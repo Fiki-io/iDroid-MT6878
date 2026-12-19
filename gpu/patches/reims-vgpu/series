@@ -56,3 +56,5 @@ Texture-descriptor-checks-name-the-texture-type-only.patch
 copied-cache-clean-chunks-in-CPU-base-when-Shared-re.patch
 copied-print-Shared-CPU-read-probe-to-stderr.patch
 Android-back-BAR2-RegionMemory-with-AHardwareBuffer-.patch
+Android-reuse-BAR2-dma-buf-block-for-heaps-over-ho.patch
+Android-raise-compile-pool-MAX_THREADS-to-5.patch

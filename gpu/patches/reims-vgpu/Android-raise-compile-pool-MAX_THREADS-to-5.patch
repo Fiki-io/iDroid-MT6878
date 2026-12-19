@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <Fiki-io@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:20:01 +0000
+Subject: [PATCH] Android: raise compile pool MAX_THREADS to 5
+
+Because CompilePool leaves one thread reserved so no single context can
+starve other contexts, MAX_THREADS = 4 capped a lone foreground process
+to 3 shader compiles at once on 8-core (4P+4E) Android phones. Raise
+MAX_THREADS to 5 on Android so a single active context can use four
+threads while keeping the last thread reserved.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
+---
+ crates/reims-vgpu/src/graphics/compile.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 675eafdbe9882c836fef34b74aed5a13d30cef23..59f8f6e597320c68f1e160eb0b93568ea96922d8 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -172,7 +172,12 @@ use reims_vgpu_vulkan::exit_gate;
+ use reims_vgpu_vulkan::rt_platform;
+ use zerocopy::FromBytes;
+ 
+-/// The most compile threads a device runs.
++/// The most compile threads a device runs. On Android (typically 4+ big cores
++/// on 8-core SoCs), keep five threads so one active context can compile on four
++/// cores while reserving the last thread for other contexts.
++#[cfg(target_os = "android")]
++const MAX_THREADS: usize = 5;
++#[cfg(not(target_os = "android"))]
+ const MAX_THREADS: usize = 4;
+ 
+ /// The target of each compile's line.

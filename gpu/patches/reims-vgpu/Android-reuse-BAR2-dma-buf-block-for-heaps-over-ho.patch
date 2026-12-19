@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <Fiki-io@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:20:00 +0000
+Subject: [PATCH] Android: reuse BAR2 dma-buf block for heaps over host memory
+
+BAR2 RegionMemory is already imported zero-copy into KnownBlocks on ARM64
+Android when buffer::over_host_memory runs, yet heap::over_host_memory
+skipped both ensure_region_dmabuf and KnownBlocks::mapping. As a result,
+all 23 Region heaps fell back to import_pages -> copied() and counted
+against rt-imports-refused and rt-gpu-address-unpinned.
+
+Expose ensure_region_dmabuf as pub(super) and consult KnownBlocks::mapping
+for non-read-only heaps over host memory before falling back to import_pages.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
+---
+ .../src/rt_platform/buffer.rs                 |  2 +-
+ .../reims-vgpu-vulkan/src/rt_platform/heap.rs | 40 ++++++++++++-------
+ 2 files changed, 26 insertions(+), 16 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index a1ed78123523f814d48bfe09fa60da2d0ef8b88a..ffead406364dac04005b1cfb6e71a0729f94193a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1871,7 +1871,7 @@ fn range_of(
+ /// the whole BAR2 dma-buf once into `KnownBlocks` so every no-copy buffer in BAR2 hits the fast
+ /// `KnownBlocks::mapping()` path with zero copies and proper `EscapedImport` coherence tracking.
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+-fn ensure_region_dmabuf(device: &RtObj<RtDevice>, first: HostPtr, length: u64) {
++pub(super) fn ensure_region_dmabuf(device: &RtObj<RtDevice>, first: HostPtr, length: u64) {
+     static FAILED: AtomicBool = AtomicBool::new(false);
+     static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+     if FAILED.load(Ordering::Relaxed) {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+index 8f41cc42e2b02e9d0c0b5749ebb0a9771d1cf0df..15f07d4082084fa1f0a2a36fd9c6dfde5cb31313 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+@@ -354,23 +354,33 @@ pub fn over_host_memory(
+     let (block, offset, block_address, deallocator) = match known {
+         Some(((block, offset), pin)) => (block, offset, pin - offset, deallocator),
+         None => {
+-            if let Some(pin) = pin {
+-                unpinned(SEL, pin);
++            #[cfg(any(target_os = "linux", target_os = "android"))]
++            if !read_only {
++                buffer::ensure_region_dmabuf(device, first, size);
+             }
+-            let access = match read_only {
+-                true => PagesAccess::ReadOnly,
+-                false => PagesAccess::Writable,
+-            };
+-            // rt's release of the import runs the deallocator, once rt freed it.
+-            let then = move || {
+-                if let Some(deallocator) = deallocator {
+-                    deallocator();
++            let mapping = (!read_only).then(|| device.known_blocks().mapping(first, size));
++            if let Some((block, offset)) = mapping.flatten() {
++                let address = address_of(&block, SEL).ok_or(NilCause::Other)?;
++                (block, offset, address, deallocator)
++            } else {
++                if let Some(pin) = pin {
++                    unpinned(SEL, pin);
+                 }
+-            };
+-            let imported = buffer::import_pages(device, SEL, first, size, access, then);
+-            let (block, offset) = imported.ok_or(NilCause::Memory)?;
+-            let address = address_of(&block, SEL).ok_or(NilCause::Other)?;
+-            (block, offset, address, None)
++                let access = match read_only {
++                    true => PagesAccess::ReadOnly,
++                    false => PagesAccess::Writable,
++                };
++                // rt's release of the import runs the deallocator, once rt freed it.
++                let then = move || {
++                    if let Some(deallocator) = deallocator {
++                        deallocator();
++                    }
++                };
++                let imported = buffer::import_pages(device, SEL, first, size, access, then);
++                let (block, offset) = imported.ok_or(NilCause::Memory)?;
++                let address = address_of(&block, SEL).ok_or(NilCause::Other)?;
++                (block, offset, address, None)
++            }
+         }
+     };
+     // A copy just made is the heap's to hold from here (`super::copied::Fresh`).

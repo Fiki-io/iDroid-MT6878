@@ -697,13 +697,20 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   if (!th) return 4;
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
   constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
+  constexpr uint32_t kDebugWords = 130;  // ARM_DEBUG_STATE64_COUNT (bvr/bcr/wvr/wcr[16] + mdscr_el1)
   constexpr uint32_t kNeonWords = 132;  // ARM_NEON_STATE64_COUNT
   uint32_t head = flavor == 1 ? 2 : 0;
   if (flavor == 17 ? *count < kNeonWords
+      : flavor == 15 ? *count < kDebugWords
       : flavor == 7 ? *count < kExcWords
                     : ((flavor != 6 && flavor != 1) || *count < head + kWords)) {
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
+  }
+  if (flavor == 15) {
+    memset(out, 0, kDebugWords * sizeof(uint32_t));
+    *count = kDebugWords;
+    return 0;
   }
   if (flavor == 7) {
     memset(out, 0, kExcWords * sizeof(uint32_t));

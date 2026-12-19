@@ -35,13 +35,13 @@ final class AudioLink {
     /** Silence after the last received PCM chunk before stopping the track to avoid underruns. */
     private static final int IDLE_MS = 80;
     /** Target jitter cushion ahead of the playback head: absorbs guest IO and frame spikes. */
-    private static final int TARGET_MS = 45;
+    private static final int TARGET_MS = 65;
     /** Requested track capacity, subject to Android's minimum. */
-    private static final int BUFFER_MS = 120;
+    private static final int BUFFER_MS = 180;
     /** Discard oldest queued stream frames if total lag exceeds this threshold. */
-    private static final int MAX_LAG_MS = 180;
+    private static final int MAX_LAG_MS = 260;
     /** Upper bound on reported audio-to-haptic sync delay. */
-    private static final int MAX_SYNC_MS = 250;
+    private static final int MAX_SYNC_MS = 300;
     /** Conservative initial HAL output latency estimate until AudioTrack.getTimestamp locks in. */
     private static final int DEFAULT_HAL_MS = 25;
 
