@@ -1759,10 +1759,12 @@ void shed_under_pressure() {
   // Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
   // and entries are recorded only after a successful kill.
   constexpr int kCooldownCap = 512;
-  constexpr int64_t kBaseCooldownNs = 20000000000LL;      // 20 s
-  constexpr int64_t kMaxCooldownNs = 300000000000LL;      // 300 s (5 min)
-  constexpr int64_t kStrikeWindowNs = 180000000000LL;     // 3 min repeat window
+  constexpr int64_t kBaseCooldownNs = 20000000000LL;         // 20 s (severe / LMK protection)
+  constexpr int64_t kNonSevereBaseCooldownNs = 60000000000LL; // 60 s (avoid widget/poster thrash)
+  constexpr int64_t kMaxCooldownNs = 300000000000LL;         // 300 s (5 min)
+  constexpr int64_t kStrikeWindowNs = 360000000000LL;        // 6 min repeat window (covers 180 s cd)
   const bool severe = pct < levels.severe_pct;
+  const int max_kills = severe ? budget : std::min(budget, 2);
   static struct {
     uint64_t hash;
     int64_t at_ns;
@@ -1770,8 +1772,8 @@ void shed_under_pressure() {
     uint8_t strikes;
   } shed[kCooldownCap];
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
-    for (int i = 0; i < n && killed < budget; ++i) {
+  for (int tier = 0; tier <= 1 && killed < max_kills; ++tier) {
+    for (int i = 0; i < n && killed < max_kills; ++i) {
       if (victims[i].tier != tier) continue;
       uint64_t vh = 1469598103934665603ull;
       for (const char* s = victims[i].path; *s; ++s) {
@@ -1798,16 +1800,17 @@ void shed_under_pressure() {
       if (::kill(victims[i].host, SIGKILL) != 0) continue;
       ++killed;
       uint8_t strikes = 1;
-      int64_t cooldown_ns = kBaseCooldownNs;
+      int64_t cooldown_ns = severe ? kBaseCooldownNs : kNonSevereBaseCooldownNs;
       const int slot = match_slot >= 0 ? match_slot : free_slot;
       if (slot >= 0) {
         if (match_slot >= 0 && now - shed[slot].at_ns < kStrikeWindowNs) {
           strikes = static_cast<uint8_t>(std::min<int>(shed[slot].strikes + 1, 5));
-          // Escalate 20 s -> 60 s -> 180 s -> 300 s when the same path keeps respawning.
-          int64_t next = kBaseCooldownNs;
+          // Escalate 60 s -> 180 s -> 300 s under non-severe pressure so repeatedly respawning
+          // poster/widget extensions do not thrash CPU and memory during app launches.
+          int64_t next = kNonSevereBaseCooldownNs;
           for (uint8_t s = 1; s < strikes && next < kMaxCooldownNs; ++s)
             next = std::min(next * 3, kMaxCooldownNs);
-          cooldown_ns = next;
+          cooldown_ns = severe ? kBaseCooldownNs : next;
         }
         shed[slot].hash = vh;
         shed[slot].at_ns = now;
