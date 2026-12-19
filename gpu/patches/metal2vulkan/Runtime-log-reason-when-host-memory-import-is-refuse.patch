@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sat, 19 Dec 2026 12:54:33 +0700
+Subject: [PATCH] Runtime: log reason when host-memory import is refused
+
+Log up to 8 refusals per process across NoImport, ImportAlignment, vkGetMemoryHostPointerPropertiesEXT, ImportType, and vkMapMemory pointer mismatch so devices stuck on the CPU-copied fallback report why imports failed.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid <idroid@localhost>
+---
+ crates/metal2vulkan-runtime/src/import.rs | 69 +++++++++++++++++++----
+ crates/metal2vulkan-runtime/src/memory.rs | 11 +++-
+ 2 files changed, 69 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..98e6f34aaef9d4cfab464829fe6211dbe3042ae8 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -1039,12 +1039,32 @@ impl Device {
+             return Err(Error::Quiesced);
+         }
+         check_len(core, handle, len)?;
++        static REFUSED_LOGS: std::sync::atomic::AtomicUsize =
++            std::sync::atomic::AtomicUsize::new(0);
++        let should_log = || {
++            REFUSED_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
++        };
+         let Some((host, alignment)) = &core.imports.host else {
++            if should_log() {
++                eprintln!(
++                    "metal2vulkan: host import refused: NoImport (coherent=0x{:x} host_visible=0x{:x} host_cached=0x{:x} non_coherent_host_import={})",
++                    core.imports.coherent,
++                    core.imports.host_visible,
++                    core.imports.host_cached,
++                    core.imports.non_coherent_host_import
++                );
++            }
+             return Err(Error::Limit(Limit::NoImport { handle }));
+         };
+         let alignment = *alignment;
+         let address = pointer.addr().get() as u64;
+         if !address.is_multiple_of(alignment) || !len.is_multiple_of(alignment) {
++            if should_log() {
++                eprintln!(
++                    "metal2vulkan: host import refused: ImportAlignment addr=0x{:x} len={} align={}",
++                    address, len, alignment
++                );
++            }
+             return Err(Error::Limit(Limit::ImportAlignment {
+                 handle,
+                 len,
+@@ -1053,7 +1073,7 @@ impl Device {
+         }
+         let mut properties = vk::MemoryHostPointerPropertiesEXT::default();
+         // SAFETY: the extension is enabled; the pointer is host memory (the caller's).
+-        unsafe {
++        if let Err(result) = unsafe {
+             (host.fp().get_memory_host_pointer_properties_ext)(
+                 host.device(),
+                 handle.vk(),
+@@ -1062,22 +1082,42 @@ impl Device {
+             )
+         }
+         .result()
+-        .map_err(Error::vulkan("vkGetMemoryHostPointerPropertiesEXT"))?;
++        {
++            if should_log() {
++                eprintln!(
++                    "metal2vulkan: host import refused: vkGetMemoryHostPointerPropertiesEXT={:?} addr=0x{:x} len={}",
++                    result, address, len
++                );
++            }
++            return Err(Error::vulkan("vkGetMemoryHostPointerPropertiesEXT")(result));
++        }
+         let needs = memory::import_requirements(core, len, handle.vk());
+         let offered = properties.memory_type_bits;
+-        let (index, vk_mapped) = host_type_for(
++        let Some((index, vk_mapped)) = host_type_for(
+             offered,
+             needs.memory_type_bits,
+             core.imports.coherent,
+             core.imports.host_visible,
+             core.imports.host_cached,
+             core.imports.non_coherent_host_import,
+-        )
+-        .ok_or(Error::Limit(Limit::ImportType {
+-            handle,
+-            offered,
+-            listed: needs.memory_type_bits,
+-        }))?;
++        ) else {
++            if should_log() {
++                eprintln!(
++                    "metal2vulkan: host import refused: ImportType offered=0x{:x} listed=0x{:x} coherent=0x{:x} host_visible=0x{:x} host_cached=0x{:x} non_coherent_host_import={}",
++                    offered,
++                    needs.memory_type_bits,
++                    core.imports.coherent,
++                    core.imports.host_visible,
++                    core.imports.host_cached,
++                    core.imports.non_coherent_host_import
++                );
++            }
++            return Err(Error::Limit(Limit::ImportType {
++                handle,
++                offered,
++                listed: needs.memory_type_bits,
++            }));
++        };
+         check_size(handle, len, &needs)?;
+         let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+             .handle_type(handle.vk())
+@@ -1104,7 +1144,16 @@ impl Device {
+                 },
+             )
+         }
+-        .map_err(ImportFailed::error)?;
++        .map_err(|failed| {
++            let err = ImportFailed::error(failed);
++            if should_log() {
++                eprintln!(
++                    "metal2vulkan: host import refused: memory::import failed type={} vk_mapped={} len={} err={}",
++                    index, vk_mapped, len, err
++                );
++            }
++            err
++        })?;
+         Ok((claim(core, memory, release), index))
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 3a1ac02278adf2a58e0a27dcd840652f38293456..5daf25dae3042d3fc36e2b14de54946e2d1dccde 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -4018,7 +4018,16 @@ pub(crate) unsafe fn import(
+         // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
+         // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
+         // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
+-        if !mapping.is_some_and(|m| m.get().as_ptr().cast() == mapped) {
++        let expected = mapping.map(|m| m.get().as_ptr());
++        if !expected.is_some_and(|p| p.cast() == mapped) {
++            static MAP_MISMATCH_LOGS: std::sync::atomic::AtomicUsize =
++                std::sync::atomic::AtomicUsize::new(0);
++            if MAP_MISMATCH_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
++                eprintln!(
++                    "metal2vulkan: host import refused: vkMapMemory returned {:?}, expected {:?} (type={}, len={})",
++                    mapped, expected, info.memory_type_index, len
++                );
++            }
+             // SAFETY: `memory` was just mapped above and nothing uses it yet.
+             unsafe { device.unmap_memory(memory) };
+             return Err(undo(Error::Limit(Limit::ImportType {

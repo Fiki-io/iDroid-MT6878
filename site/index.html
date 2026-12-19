@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+<!--#head-->
+<title><span class="en">iDroid: Run iOS on Android natively, no root or flashing</span><span class="zh">iDroid：在安卓手机上原生运行 iOS，不刷机、不 root</span></title>
+<meta name="description" content="iDroid runs iOS on your Android phone inside an ordinary app: no flashing, no root, no emulator. Boots in under a minute, up to 120 FPS. Free and open source." data-zh-content="iDroid 是一个普通的 Android App，在你的安卓手机上原生运行 iOS：不刷机、不 root、不是模拟器。不到一分钟启动到主屏幕，最高 120 FPS，免费开源。">
+<!-- The build (scripts/build-site.py) adds the page's WebPage, its breadcrumbs and its FAQ
+     (from the questions below, in the page's language) to these. -->
+<script type="application/ld+json">
+{
+ "@context": "https://schema.org",
+ "@graph": [
+  {
+   "@type": "WebSite",
+   "@id": "https://idroid.run/#site",
+   "url": "https://idroid.run/",
+   "name": "iDroid",
+   "inLanguage": [
+    "en",
+    "zh-CN"
+   ]
+  },
+  {
+   "@type": "SoftwareApplication",
+   "@id": "https://idroid.run/#app",
+   "name": "iDroid",
+   "url": "https://idroid.run/",
+   "description": "iDroid runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root and no CPU emulation. A small program, ikernel, stands in for Apple's XNU kernel.",
+   "applicationCategory": "UtilitiesApplication",
+   "operatingSystem": "Android 11 or later",
+   "softwareVersion": "{{version}}",
+   "datePublished": "2026-12-09",
+   "image": "https://idroid.run/og.jpg",
+   "processorRequirements": "arm64 with LSE atomics",
+   "memoryRequirements": "6 GB (8 GB recommended)",
+   "storageRequirements": "50 GB",
+   "downloadUrl": "https://github.com/tiann/iDroid/releases/latest",
+   "releaseNotes": "https://github.com/tiann/iDroid/releases",
+   "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+   "isAccessibleForFree": true,
+   "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+   },
+   "author": {
+    "@type": "Person",
+    "name": "weishu",
+    "url": "https://github.com/tiann",
+    "sameAs": [
+     "https://www.youtube.com/@weishu1024"
+    ]
+   },
+   "video": {
+    "@id": "https://idroid.run/#video"
+   },
+   "sameAs": [
+    "https://github.com/tiann/iDroid"
+   ]
+  },
+  {
+   "@type": "VideoObject",
+   "@id": "https://idroid.run/#video",
+   "name": "iOS 27.2 running on Android in an ordinary app",
+   "description": "iOS 27.2 running on an Android phone inside iDroid, an ordinary app: no root and no bootloader unlock.",
+   "thumbnailUrl": "https://i.ytimg.com/vi/Af5EwiU-crM/hqdefault.jpg",
+   "uploadDate": "2026-12-09T18:10:13-08:00",
+   "duration": "PT58S",
+   "contentUrl": "https://www.youtube.com/shorts/Af5EwiU-crM",
+   "embedUrl": "https://www.youtube.com/embed/Af5EwiU-crM"
+  }
+ ]
+}
+</script>
+<link rel="stylesheet" href="/phone.css">
+<script src="/phone.js" defer></script>
+</head>
+<body>
+<!--#nav-->
+
+<header class="hero">
+  <div class="wrap">
+    <div>
+      <span class="badge"><i></i><span class="en">Work in progress · version {{version}}</span><span class="zh">开发中 · {{version}} 版</span></span>
+      <h1>
+        <span class="en">Open an app.<br>You're in <em>iOS</em>.</span>
+        <span class="zh">打开 App，<br>就是 <em>iOS</em>。</span>
+      </h1>
+      <p class="lede">
+        <span class="en"><b>No flashing. Native speed. Up to 120 FPS.</b><br>iDroid runs iOS on your Android phone as an ordinary app, and your Android stays as it is: tap it, and a real iOS boots to the Home Screen in under a minute.</span>
+        <span class="zh"><b>不刷机，原生速度，最高 120 FPS。</b><br>iDroid 以普通 App 的形式在 Android 手机上运行 iOS，Android 原封不动：点开它，真正的 iOS 不到一分钟启动到主屏幕。</span>
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="/download/"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
+        <a class="btn" href="#requirements"><span class="en">Will my phone run it?</span><span class="zh">我的手机能跑吗？</span></a>
+        <a class="btn" href="https://github.com/tiann/iDroid"><svg class="ghi" viewBox="0 0 16 16" aria-hidden="true"><use href="#gh-mark"/></svg><span class="en">Source on GitHub</span><span class="zh">GitHub 源码</span></a>
+      </div>
+      <div class="nots">
+        <span class="en">No flashing</span><span class="zh">无需刷机</span>
+        <span class="en">No root</span><span class="zh">无需 root</span>
+        <span class="en">No emulation</span><span class="zh">没有模拟器</span>
+        <span class="en">Open source</span><span class="zh">开源</span>
+      </div>
+    </div>
+    <div class="stage">
+      <div class="phone" role="group" aria-label="A demo of iOS inside iDroid">
+        <div class="screen"><img src="/idroid-boot.svg" alt=""></div>
+      </div>
+      <p class="demo-note">
+        <span class="en">iDroid's boot animation, then iOS. Tap and swipe the phone, try its side buttons: it's a demo of what the app gives you.</span>
+        <span class="zh">先是 iDroid 的开机动画，然后是 iOS。点一点、滑一滑，按按侧边的按键：这是演示，真正的 iOS 在 App 里。</span>
+        <br><button class="replay" type="button" hidden><span class="en">↻ Replay boot</span><span class="zh">↻ 重新开机</span></button>
+      </p>
+    </div>
+  </div>
+</header>
+
+<div class="stats">
+  <div class="wrap">
+    <div class="stat reveal">
+      <div class="n">0</div>
+      <div class="l"><span class="en">flashing, unlocking or root: your Android stays untouched</span><span class="zh">刷机、解锁、root 都不需要，Android 原封不动</span></div>
+    </div>
+    <div class="stat reveal">
+      <div class="n">&lt;1<small><span class="en">min</span><span class="zh">分钟</span></small></div>
+      <div class="l"><span class="en">from tapping the icon to the iOS Home Screen</span><span class="zh">从点开图标到 iOS 主屏幕</span></div>
+    </div>
+    <div class="stat reveal">
+      <div class="n">120<small>FPS</small></div>
+      <div class="l"><span class="en">on high-refresh screens, drawn by the phone's GPU</span><span class="zh">跟上高刷屏，由手机 GPU 渲染</span></div>
+    </div>
+    <div class="stat reveal">
+      <div class="n"><span class="en">Native</span><span class="zh">原生</span></div>
+      <div class="l"><span class="en">speed: iOS code runs straight on your CPU, no emulator</span><span class="zh">速度：iOS 代码直接跑在你的处理器上，没有模拟器</span></div>
+    </div>
+  </div>
+</div>
+
+<section id="highlights">
+  <div class="wrap">
+    <div class="eyebrow reveal"><span class="en">Why iDroid</span><span class="zh">为什么选 iDroid</span></div>
+    <h2 class="reveal"><span class="en">Your Android stays. iOS is one tap away.</span><span class="zh">Android 不动，iOS 随开随用。</span></h2>
+    <div class="hl">
+      <div class="hlcard reveal">
+        <div class="hlhead">
+          <div class="ic">⇄</div>
+          <h3><span class="en">No flashing. Keep your Android.</span><span class="zh">不刷机，Android 照常用</span></h3>
+        </div>
+        <p><span class="en">Nothing is installed over your system: no unlocked bootloader, no custom ROM, no root, no wiped data. iDroid is an app like any other. Open it and you are in iOS; switch away and you are back in Android, with iOS still running behind it.</span><span class="zh">不往你的系统上覆盖任何东西：不解锁 BL，不刷第三方 ROM，不 root，不清数据。iDroid 和其他 App 一样就是个 App。打开它就进入 iOS；切走就回到 Android，iOS 在后台继续运行。</span></p>
+        <ul class="ticks">
+          <li><span class="en">Your Android apps and data stay as they are</span><span class="zh">你的 Android 应用和数据都不受影响</span></li>
+          <li><span class="en">iOS runs inside the app's own sandbox</span><span class="zh">iOS 运行在 App 自己的沙盒里</span></li>
+          <li><span class="en">Don't want it any more? Uninstall the app</span><span class="zh">不想用了？卸载 App 即可</span></li>
+        </ul>
+      </div>
+      <div class="hlcard reveal">
+        <div class="hlhead">
+          <div class="ic">⚡</div>
+          <h3><span class="en">Fast to start. Native to run.</span><span class="zh">启动快，原生跑</span></h3>
+        </div>
+        <p><span class="en">There is no emulator in the way. Android phones and iPhones share the same kind of processor, so iOS's own code runs directly on yours, at full speed. It reaches the Home Screen in under a minute, and the GPU draws it at your screen's refresh rate.</span><span class="zh">中间没有模拟器。Android 手机和 iPhone 用的是同一类处理器，所以 iOS 自己的代码直接在你的处理器上全速运行。不到一分钟进入主屏幕，GPU 按你屏幕的刷新率绘制画面。</span></p>
+        <ul class="ticks">
+          <li><span class="en">Under a minute from tap to Home Screen</span><span class="zh">从点开到主屏幕不到一分钟</span></li>
+          <li><span class="en">Native arm64 execution: no translation</span><span class="zh">arm64 原生执行，没有指令翻译</span></li>
+          <li><span class="en">Up to 120 FPS, with Metal running on your GPU</span><span class="zh">最高 120 FPS，Metal 跑在你的 GPU 上</span></li>
+        </ul>
+      </div>
+    </div>
+    <p class="fine reveal"><span class="en">Measured on a phone with a 120 Hz screen and a Qualcomm Adreno GPU: scrolling Settings renders 115–120 frames a second. The first boot after setup takes longer, as after restoring an iPhone.</span><span class="zh">实测于 120 Hz 屏幕、高通 Adreno GPU 的手机：滑动“设置”时每秒渲染 115–120 帧。完成设置后的第一次启动会久一些，就像 iPhone 刚刷完机。</span></p>
+  </div>
+</section>
+
+<section id="demo" style="padding-top: 24px">
+  <div class="wrap demo">
+    <div>
+      <div class="eyebrow reveal"><span class="en">See it run</span><span class="zh">实机演示</span></div>
+      <h2 class="reveal"><span class="en">A real phone. A real iOS.</span><span class="zh">真手机，真 iOS。</span></h2>
+      <p class="sub reveal">
+        <span class="en">The phone at the top of this page is a sketch to play with. The video is the real thing: iOS 27.2, running on an Android phone inside iDroid.</span>
+        <span class="zh">页面顶部那部手机是画出来给你玩的。视频里的是真东西：iOS 27.2 在 Android 手机上的 iDroid 里运行。</span>
+      </p>
+      <p class="reveal"><a href="https://www.youtube.com/shorts/Af5EwiU-crM"><span class="en">Watch it on YouTube</span><span class="zh">在 YouTube 上观看</span> →</a></p>
+    </div>
+    <div class="video reveal">
+      <iframe src="https://www.youtube-nocookie.com/embed/Af5EwiU-crM" title="iOS 27.2 running on Android in an ordinary app" loading="lazy" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+    </div>
+  </div>
+</section>
+
+<section id="how" style="padding-top: 24px">
+  <div class="wrap">
+    <div class="eyebrow reveal"><span class="en">How it works</span><span class="zh">原理</span></div>
+    <h2 class="reveal"><span class="en">Only the kernel is swapped.</span><span class="zh">只换掉了内核。</span></h2>
+    <p class="sub reveal">
+      <span class="en">Android phones and iPhones share the same kind of processor. So instead of emulating one, iDroid lets iOS's code run as it is, and replaces just the one part an Android app can't have: Apple's XNU kernel. A small program, <code>ikernel</code>, answers every request iOS makes of it.</span>
+      <span class="zh">Android 手机和 iPhone 用的是同一类处理器。所以 iDroid 不去模拟处理器，而是让 iOS 的代码原样运行，只替换掉 Android 应用里不可能有的那一部分：Apple 的 XNU 内核。一个叫 <code>ikernel</code> 的小程序负责应答 iOS 对内核提出的每一个请求。</span>
+    </p>
+
+    <div class="stackcmp reveal">
+      <div class="stack">
+        <h3><span class="en">On an iPhone</span><span class="zh">在 iPhone 上</span></h3>
+        <div class="layer ios"><span class="en">Apps &amp; SpringBoard</span><span class="zh">应用与 SpringBoard</span></div>
+        <div class="layer ios"><span class="en">iOS frameworks &amp; daemons</span><span class="zh">iOS 框架与守护进程</span></div>
+        <div class="layer">XNU <small><span class="en">Apple's kernel</span><span class="zh">Apple 的内核</span></small></div>
+        <div class="layer dim"><span class="en">Apple silicon</span><span class="zh">Apple 芯片</span> <small>arm64</small></div>
+      </div>
+      <div class="stack">
+        <h3><span class="en">With iDroid</span><span class="zh">用 iDroid</span></h3>
+        <div class="layer ios"><span class="en">Apps &amp; SpringBoard</span><span class="zh">应用与 SpringBoard</span> <small><span class="en">unmodified</span><span class="zh">未修改</span></small></div>
+        <div class="layer ios"><span class="en">iOS frameworks &amp; daemons</span><span class="zh">iOS 框架与守护进程</span> <small><span class="en">unmodified</span><span class="zh">未修改</span></small></div>
+        <div class="layer swap">ikernel <small><span class="en">stands in for XNU, inside an Android app</span><span class="zh">在 Android 应用里代替 XNU</span></small></div>
+        <div class="layer dim"><span>Android · Linux</span> <small><span class="en">your phone's arm64 CPU</span><span class="zh">你手机的 arm64 处理器</span></small></div>
+      </div>
+    </div>
+
+    <div class="grid" style="margin-top: 28px">
+      <div class="card reveal">
+        <div class="ic">⌁</div>
+        <h3><span class="en">ikernel plays XNU</span><span class="zh">ikernel 扮演 XNU</span></h3>
+        <p>
+          <span class="en">Every system call iOS makes is caught by a seccomp filter and answered by ikernel: BSD calls, Mach messages and ports, kqueue, the thread workqueue, IOKit.</span>
+          <span class="zh">iOS 发出的每一个系统调用都被 seccomp 过滤器截住，交给 ikernel 应答：BSD 调用、Mach 消息与端口、kqueue、线程工作队列、IOKit。</span>
+        </p>
+      </div>
+      <div class="card reveal">
+        <div class="ic">⧉</div>
+        <h3><span class="en">Real processes</span><span class="zh">真正的进程</span></h3>
+        <p>
+          <span class="en">Each iOS process is a Linux process of its own, all children of the app, inside its sandbox. The kernel state they share lives in one shared memory arena.</span>
+          <span class="zh">每个 iOS 进程都是一个独立的 Linux 进程，都是应用的子进程，都在应用的沙盒里。它们共享的内核状态放在同一块共享内存里。</span>
+        </p>
+      </div>
+      <div class="card reveal">
+        <div class="ic">◫</div>
+        <h3><span class="en">Metal on your GPU</span><span class="zh">Metal 跑在你的 GPU 上</span></h3>
+        <p>
+          <span class="en">iOS draws with Metal; iDroid carries it to Vulkan on the phone's GPU and hands the frames to Android's compositor without a copy, at the screen's refresh rate. Devices without such a GPU are not supported; CPU rendering can be chosen there, and is slow.</span>
+          <span class="zh">iOS 用 Metal 绘图；iDroid 把它转成 Vulkan，交给手机的 GPU，画好的帧不经复制直接送进 Android 的合成器，帧率跟随屏幕刷新率。没有这种 GPU 的设备不受支持；可以自行选择 CPU 渲染，但很慢。</span>
+        </p>
+      </div>
+      <div class="card reveal">
+        <div class="ic">♪</div>
+        <h3><span class="en">The phone's own hardware</span><span class="zh">用手机自己的硬件</span></h3>
+        <p>
+          <span class="en">Hardware is described, not emulated: the screen, touch, buttons, speaker, cameras and motion sensors appear to iOS as its own devices. Edge swipes reach iOS as its gestures, its sound plays from your speaker, and its Camera takes pictures with your phone's.</span>
+          <span class="zh">硬件是“描述”出来的，不是模拟出来的：屏幕、触控、按键、扬声器、摄像头和运动传感器在 iOS 看来就是它自己的设备。边缘滑动就是 iOS 的手势，iOS 的声音从你的扬声器里出来，“相机”用你手机的摄像头拍照。</span>
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="start" style="background: var(--bg2); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line)">
+  <div class="wrap">
+    <div class="eyebrow reveal"><span class="en">Get started</span><span class="zh">上手</span></div>
+    <h2 class="reveal"><span class="en">No computer needed.</span><span class="zh">不需要电脑。</span></h2>
+    <p class="sub reveal">
+      <span class="en">Download the app and open it: it walks you through setup on the phone itself, from checking your device to the first boot.</span>
+      <span class="zh">下载应用并打开，它会在手机上一步步引导你完成设置，从检查设备一直到第一次启动。</span>
+    </p>
+    <ol class="steps">
+      <li class="reveal">
+        <h3><span class="en">Check</span><span class="zh">检查</span></h3>
+        <p><span class="en">The guide checks the processor, kernel, memory, storage and GPU.</span><span class="zh">引导程序检查处理器、内核、内存、存储空间和 GPU。</span></p>
+      </li>
+      <li class="reveal">
+        <h3><span class="en">Allow</span><span class="zh">放开限制</span></h3>
+        <p><span class="en">Lift Android's limit on child processes and let the app run in the background.</span><span class="zh">解除 Android 对子进程数量的限制，并允许应用在后台运行。</span></p>
+      </li>
+      <li class="reveal">
+        <h3><span class="en">Download</span><span class="zh">下载</span></h3>
+        <p><span class="en">The firmware comes straight from Apple's servers: only the parts needed, resumable, checked.</span><span class="zh">固件直接从 Apple 的服务器下载：只下需要的部分，可断点续传，下载完会校验。</span></p>
+      </li>
+      <li class="reveal">
+        <h3><span class="en">Prepare</span><span class="zh">准备</span></h3>
+        <p><span class="en">The phone unpacks and prepares the firmware itself, in about two minutes.</span><span class="zh">手机自己解包、准备固件，大约两分钟。</span></p>
+      </li>
+      <li class="reveal">
+        <h3><span class="en">Boot</span><span class="zh">启动</span></h3>
+        <p><span class="en">The first boot takes a while, as after restoring an iPhone. After that, under a minute.</span><span class="zh">第一次启动比较久，就像 iPhone 刚刷完机。之后每次不到一分钟。</span></p>
+      </li>
+    </ol>
+    <div class="cta reveal" style="margin-top: 32px">
+      <a class="btn primary" href="/download/"><span class="en">Download the APK</span><span class="zh">下载 APK</span> ↓</a>
+      <a class="btn" href="#requirements"><span class="en">Check the requirements first</span><span class="zh">先看看设备要求</span></a>
+    </div>
+  </div>
+</section>
+
+<section id="requirements">
+  <div class="wrap">
+    <div class="eyebrow reveal"><span class="en">Requirements</span><span class="zh">设备要求</span></div>
+    <h2 class="reveal"><span class="en">Will my phone run it?</span><span class="zh">我的手机能跑吗？</span></h2>
+    <p class="sub reveal">
+      <span class="en">iDroid needs an arm64 phone with room to spare. It asks little of the processor beyond LSE atomics, so phones such as the Pixel 6 run it too. The setup guide checks all of this for you.</span>
+      <span class="zh">iDroid 需要一部空间充足的 arm64 手机。它对处理器的要求不高，支持 LSE 原子指令即可，Pixel 6 这样的手机也能运行。设置引导会帮你逐项检查。</span>
+    </p>
+    <div class="req">
+      <table class="reveal">
+        <tr><td><span class="en">Processor</span><span class="zh">处理器</span></td><td><span class="en">arm64 with LSE atomics</span><span class="zh">arm64，支持 LSE 原子指令</span> <span class="mono" style="color: var(--muted)"><span class="en">(PAuth, RCpc and JSCVT are not needed)</span><span class="zh">（不要求 PAuth、RCpc、JSCVT）</span></span></td></tr>
+        <tr><td><span class="en">Kernel</span><span class="zh">内核</span></td><td>Linux 5.13 <span class="en">or later</span><span class="zh">或更新</span> <span class="mono" style="color: var(--muted)"><span class="en">(5.10 with PAC key control backported, 4.19 without PAuth)</span><span class="zh">（已回移 PAC 密钥控制时为 5.10，没有 PAuth 时为 4.19）</span></span></td></tr>
+        <tr><td><span class="en">Memory</span><span class="zh">内存</span></td><td><span class="en">6 GB, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available.</span><span class="zh">6 GB，推荐 8 GB。4 GB 仅提供实验性支持，建议在设备支持时开启内存扩展。</span></td></tr>
+        <tr><td><span class="en">Free storage</span><span class="zh">可用存储</span></td><td>50 GB <span class="mono" style="color: var(--muted)"><span class="en">(about 39 GB with your own IPSW file)</span><span class="zh">（使用自己的 IPSW 文件时约 39 GB）</span></span></td></tr>
+        <tr><td><span class="en">GPU</span><span class="zh">GPU</span></td><td><span class="en">Android 11 or later and a <a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md#gpu">supported GPU</a>: most Adreno, and the Mali and PowerVR models tested so far. Other devices are not supported (CPU rendering by choice)</span><span class="zh">Android 11 及以上，以及<a href="https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md#gpu">受支持的 GPU</a>：大多数 Adreno，以及已测试的 Mali、PowerVR 型号。其他设备不受支持（可自行选择 CPU 渲染）</span></td></tr>
+        <tr><td><span class="en">Firmware</span><span class="zh">固件</span></td><td><span class="en">iOS 27.2.1 for iPhone 14 (about 11 GB), downloaded from Apple during setup or taken from an IPSW file on the phone</span><span class="zh">iPhone 14 的 iOS 27.2.1（约 11 GB），设置时从 Apple 下载，或使用手机上的 IPSW 文件</span></td></tr>
+      </table>
+      <div class="note reveal">
+        <h3><span class="en">What to expect today</span><span class="zh">现阶段能做什么</span></h3>
+        <ul>
+          <li><span class="en">Boots to the Home Screen; built-in apps such as Settings, Safari, Camera, Maps and Files open.</span><span class="zh">能启动到主屏幕，“设置”、Safari、“相机”、“地图”、“文件”等系统自带应用都能打开。</span></li>
+          <li><span class="en">iOS is online through your phone's network connection.</span><span class="zh">iOS 通过手机的网络连接上网。</span></li>
+          <li><span class="en">Touch, edge gestures, volume keys, sound and haptics work; so do the cameras, location and the motion sensors.</span><span class="zh">触控、边缘手势、音量键、声音和振动都能用；摄像头、定位和运动传感器也能用。</span></li>
+          <li><span class="en">Files go both ways between Android and iOS, and unencrypted <code>.ipa</code> apps install. App Store apps do not run.</span><span class="zh">文件可以在 Android 和 iOS 之间互传，未加密的 <code>.ipa</code> 应用可以安装。App Store 的应用不能运行。</span></li>
+          <li><span class="en">Hardware rendering at up to 120 Hz on supported GPUs: Adreno, and tested Mali and PowerVR models.</span><span class="zh">在支持的 GPU 上硬件渲染，最高 120 Hz：Adreno，以及已测试的 Mali、PowerVR 型号。</span></li>
+          <li><span class="en">iOS keeps running when you switch away; force-stopping the app shuts it down.</span><span class="zh">切到别的应用时 iOS 继续运行；强行停止应用就会关机。</span></li>
+          <li><span class="en">iPadOS on an iPad mini can be chosen too; macOS and watchOS are experiments.</span><span class="zh">也可以选择 iPad mini 的 iPadOS；macOS 和 watchOS 还是实验性的。</span></li>
+        </ul>
+        <p style="margin: 14px 0 0"><a href="/devices/"><span class="en">All requirements, GPUs and tested phones</span><span class="zh">完整的设备要求、GPU 和已测试的手机</span> →</a></p>
+        <p style="margin: 14px 0 0"><span class="en">iDroid is a work in progress: expect rough edges, things that don't work yet, and changes. This page describes version 0.10 (December 17, 2026); the <a href="https://github.com/tiann/iDroid/releases">release notes</a> say what changed since.</span><span class="zh">iDroid 还在开发中：会有粗糙的地方、还不能用的功能，也会经常变化。本页内容对应 0.10 版（2026 年 12 月 17 日）；之后的变化见<a href="https://github.com/tiann/iDroid/releases">发布说明</a>。</span></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="faq" style="padding-top: 24px">
+  <div class="wrap">
+    <div class="eyebrow reveal">FAQ</div>
+    <h2 class="reveal"><span class="en">Questions</span><span class="zh">常见问题</span></h2>
+    <div class="faq reveal">
+      <details>
+        <summary><span class="en">Does it change my Android system?</span><span class="zh">会改动我的 Android 系统吗？</span></summary>
+        <p><span class="en">No. There is no flashing and no root; iOS and its files live in the app's own storage, and uninstalling the app removes them. The one thing setup asks you to change is Android's limit on child processes, a setting that stays until you set it back.</span><span class="zh">不会。不刷机也不 root；iOS 和它的文件都放在 App 自己的存储空间里，卸载 App 就一起删掉了。设置过程中唯一要你改的是 Android 对子进程数量的限制，这项设置会一直保留，直到你自己改回去。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Is iDroid an iOS emulator for Android?</span><span class="zh">iDroid 是 Android 上的 iOS 模拟器吗？</span></summary>
+        <p><span class="en">No. Nothing translates or interprets iOS's instructions, and there is no virtual machine: no QEMU, no hypervisor. iOS's code runs directly on your phone's processor, as it would on an iPhone; only the kernel underneath is new. That is why it runs at native speed.</span><span class="zh">不是。没有任何东西在翻译或解释 iOS 的指令，也没有虚拟机：不用 QEMU，也没有 hypervisor。iOS 的代码直接在你手机的处理器上执行，和在 iPhone 上一样，只有底下的内核是新写的。所以它是原生速度。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Does iDroid include Apple's software?</span><span class="zh">iDroid 里包含 Apple 的软件吗？</span></summary>
+        <p><span class="en">No. iDroid contains no Apple firmware and no Apple code. The app downloads the firmware from Apple's own servers on your behalf; getting it and complying with its license is up to you.</span><span class="zh">不包含。iDroid 里没有 Apple 的固件，也没有 Apple 的代码。固件由应用替你从 Apple 自己的服务器下载；获取固件并遵守其许可协议是你自己的责任。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Can it run apps from the App Store?</span><span class="zh">能运行 App Store 里的应用吗？</span></summary>
+        <p><span class="en">No. App Store apps are encrypted, and iDroid does not decrypt them. Unencrypted <code>.ipa</code> builds can be installed: share the file to iDroid from Android, or from Files in iOS. <a href="/install-ipa/">How to install an IPA</a>.</span><span class="zh">不能。App Store 的应用是加密的，iDroid 不会解密它们。未加密的 <code>.ipa</code> 可以安装：在 Android 上把文件分享给 iDroid，或者在 iOS 的“文件”里分享。<a href="/install-ipa/">如何安装 IPA</a>。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">How do I go back, or to the Home Screen?</span><span class="zh">怎么返回？怎么回到主屏幕？</span></summary>
+        <p><span class="en">Swipe in from the left edge to go back, as on an iPhone. Swipe in from the right edge (Android's Back gesture), or press Back, to go to the Home Screen. iOS's swipe up from the bottom works too where Android leaves it to the app; Settings → Navigation and input → Android navigation bar keeps Android's bar below the screen, so that swipe always reaches iOS.</span><span class="zh">从屏幕左边缘向右滑是返回，和 iPhone 一样。从右边缘向左滑（也就是 Android 的返回手势），或者按返回键，就回到主屏幕。在 Android 不拦截的手机上，iOS 自己的底部上滑也能用；打开 设置 → 导航与输入 → 安卓导航栏，Android 的导航栏会一直显示在屏幕下方，底部上滑就总能交给 iOS。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Is iDroid open source?</span><span class="zh">iDroid 开源吗？</span></summary>
+        <p><span class="en">Yes. All of iDroid's code is <a href="https://github.com/tiann/iDroid">on GitHub</a>: <code>ikernel</code>, the Android app, the firmware's preparation and the GPU path. Read how it works, build it yourself, report a problem or send a fix.</span><span class="zh">开源。iDroid 的全部代码都在 <a href="https://github.com/tiann/iDroid">GitHub</a> 上：<code>ikernel</code>、Android 应用、固件准备和 GPU 部分。你可以读懂它怎么工作、自己编译、反馈问题或提交修复。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Do I need to root my phone?</span><span class="zh">需要 root 手机吗？</span></summary>
+        <p><span class="en">No. iDroid is an ordinary app and every iOS process runs inside its sandbox, with its permissions. You do need to lift Android's limit on child processes once, in Developer options (Android 13 and later) or with ADB (Android 12).</span><span class="zh">不需要。iDroid 是一个普通应用，每个 iOS 进程都在它的沙盒里、以它的权限运行。你只需要解除一次 Android 对子进程数量的限制：Android 13 及以上在开发者选项里设置，Android 12 用 ADB。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Which phones can run it?</span><span class="zh">哪些手机能运行？</span></summary>
+        <p><span class="en">An arm64 phone whose processor has LSE atomics, with Linux 5.13 or later (5.10 with PAC key control backported, 4.19 without PAuth), 6 GB of memory (8 GB recommended) and 50 GB of free storage. Support for 4 GB is experimental. The processor does not need PAuth, RCpc or JSCVT, so phones such as the Pixel 6 run it too. Hardware rendering needs Android 11 or later and a supported GPU: most Adreno GPUs, and the Mali and PowerVR models tested so far. Other devices are not supported: CPU rendering can be chosen there, and is slow. Older cores without LSE atomics, such as Cortex-A53 and A73, are not supported.</span><span class="zh">处理器支持 LSE 原子指令的 arm64 手机，Linux 5.13 或更新（已回移 PAC 密钥控制时为 5.10，没有 PAuth 时为 4.19），6 GB 内存（推荐 8 GB），50 GB 可用存储。4 GB 仅提供实验性支持。处理器不需要 PAuth、RCpc 和 JSCVT，所以 Pixel 6 这样的手机也能运行。硬件渲染需要 Android 11 或更新版本以及受支持的 GPU：大多数 Adreno，以及目前已测试的 Mali 和 PowerVR 型号。其他设备不受支持：可以自行选择 CPU 渲染，但很慢。没有 LSE 原子指令的老核心（如 Cortex-A53、A73）不支持。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Why 50 GB of storage?</span><span class="zh">为什么要 50 GB 存储空间？</span></summary>
+        <p><span class="en">The firmware is a whole phone's system: unpacked and prepared, iOS takes over 20 GB, and setup needs room for the download beside it while it works. With an IPSW file already on the phone there is nothing to download, and about 39 GB is enough.</span><span class="zh">固件是一整部手机的系统：解包准备好之后 iOS 要占 20 多 GB，安装过程中下载的文件也要同时放得下。如果手机上已经有 IPSW 文件，就不用下载，约 39 GB 就够。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Is this the iDroid project from 2010?</span><span class="zh">这是 2010 年的那个 iDroid 项目吗？</span></summary>
+        <p><span class="en">No. That was a different project, which ported Android to the first iPhones. This iDroid, released in 2026, does the reverse: it runs iOS on Android phones. The two share only the name.</span><span class="zh">不是。那是另一个项目，把 Android 移植到早期的 iPhone 上。这个 iDroid 发布于 2026 年，方向正好相反：在 Android 手机上运行 iOS。两者只是同名。</span></p>
+      </details>
+      <details>
+        <summary><span class="en">Is iDroid affiliated with Apple or Google?</span><span class="zh">iDroid 和 Apple 或 Google 有关系吗？</span></summary>
+        <p><span class="en">No. iDroid is an independent project, not affiliated with or endorsed by Apple or Google.</span><span class="zh">没有。iDroid 是独立项目，与 Apple 和 Google 没有关联，也未获得它们的认可。</span></p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section id="more" style="background: var(--bg2); border-top: 1px solid var(--line)">
+  <div class="wrap">
+    <div class="eyebrow reveal"><span class="en">More works</span><span class="zh">更多作品</span></div>
+    <h2 class="reveal"><span class="en">Also by <a class="author" href="https://github.com/tiann">weishu</a></span><span class="zh"><a class="author" href="https://github.com/tiann">weishu</a> 的其他作品</span></h2>
+    <p class="sub reveal"><span class="en">Systems that run where they were never meant to.</span><span class="zh">让系统跑在它本不该出现的地方。</span></p>
+    <div class="works">
+      <a class="work reveal" href="https://twoyi.app/" data-zh-href="https://twoyi.app/zh/">
+        <img src="/more/twoyi.svg" alt="">
+        <h3><span class="en">Twoyi</span><span class="zh">两仪 Twoyi</span></h3>
+        <div class="tag"><span class="en">A full Android, inside one app</span><span class="zh">一部完整的 Android，装进一个 App</span></div>
+        <p><span class="en">A separate Android system on your iPhone, iPad or Android phone, with its own home screen, apps and data. Opens in under two seconds, no jailbreak or root.</span><span class="zh">在 iPhone、iPad 或 Android 手机上运行一个独立的 Android 系统，有自己的桌面、应用和数据。不到 2 秒打开，不越狱也不 root。</span></p>
+        <span class="go">twoyi.app →</span>
+      </a>
+      <a class="work reveal" href="https://silike.app/" data-zh-href="https://silike.app/zh/">
+        <img src="/more/silike.png" alt="">
+        <h3><span class="en">silike</span><span class="zh">四象 silike</span></h3>
+        <div class="tag"><span class="en">iOS apps, anywhere</span><span class="zh">随处运行 iOS 应用</span></div>
+        <p><span class="en">Run iOS apps in your browser, and soon on Android: what Wine is to Windows software. No iPhone, no Apple account.</span><span class="zh">在浏览器里运行 iOS 应用，Android 版即将推出，就像 Wine 之于 Windows 软件。不需要 iPhone，也不需要 Apple 账号。</span></p>
+        <span class="go">silike.app →</span>
+      </a>
+      <a class="work reveal" href="https://kernelsu.org/" data-zh-href="https://kernelsu.org/zh_CN/">
+        <img src="/more/kernelsu.png" alt="">
+        <h3>KernelSU</h3>
+        <div class="tag"><span class="en">A kernel-based root solution for Android</span><span class="zh">Android 上的内核级 root 方案</span></div>
+        <p><span class="en">Root that lives in the kernel: only the apps you allow can use or even see it, and modules change /system without touching the partition. Open source.</span><span class="zh">运行在内核里的 root：只有你允许的应用能使用、甚至看见它；模块修改 /system 而不动系统分区。开源。</span></p>
+        <span class="go">kernelsu.org →</span>
+      </a>
+    </div>
+  </div>
+</section>
+
+<!--#footer-->
+</body>
+</html>

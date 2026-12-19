@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Local changes to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0).
+# Reuse parsed APFS nodes, inflate whole zlib chunks into the caller's buffer, and
+# hash a sealed tree's nodes as its integrity metadata says (SHA-256 or SHA3-256).
+
+--- a/reader.go
++++ b/reader.go
+@@ -2,0 +3,6 @@
++/*
++#cgo LDFLAGS: -lz
++#include <zlib.h>
++*/
++import "C"
++
+@@ -7,0 +14 @@
++	"crypto/sha3"
+@@ -14,0 +22,2 @@
++	"sync"
++	"unsafe"
+@@ -89 +98,2 @@
+-	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
++	sealed      bool                           // the volume sets APFS_INCOMPAT_SEALED_VOLUME
++	sum         func([]byte) [sha256.Size]byte // a sealed tree's hash of a node
+@@ -97,0 +108 @@
++	node        *readerNode
+@@ -214,0 +226,7 @@
++	r.sum = sha256.Sum256
++	// A seal without integrity metadata has the first hash there was.
++	if meta := le.Uint64(volume[1024:]); r.sealed && meta != 0 {
++		if r.sum, err = r.sealHash(meta); err != nil {
++			return nil, err
++		}
++	}
+@@ -221,0 +240,32 @@
++// The hashes a seal names (im_hash_type of integrity_meta_phys_t), each of 32
++// bytes: SHA-256, and SHA3-256 as the iPhone19,4 images of iOS 27.2.1 have it.
++const (
++	readerIntegrityMeta = 0x1e
++	readerHashSHA256    = 0x1
++	readerHashSHA3_256  = 0x106
++)
++
++// sealHash returns the hash of a sealed volume's tree nodes, which the
++// volume's integrity metadata object names after its header, version and flags.
++func (r *Reader) sealHash(object uint64) (func([]byte) [sha256.Size]byte, error) {
++	address, err := r.mapping(r.omap, object, r.transaction)
++	if err != nil {
++		return nil, err
++	}
++	meta, err := r.block(address)
++	if err != nil {
++		return nil, err
++	}
++	if le.Uint32(meta[24:])&0xffff != readerIntegrityMeta {
++		return nil, fmt.Errorf("invalid APFS integrity metadata")
++	}
++	switch kind := le.Uint32(meta[40:]); kind {
++	case readerHashSHA256:
++		return sha256.Sum256, nil
++	case readerHashSHA3_256:
++		return sha3.Sum256, nil
++	default:
++		return nil, fmt.Errorf("unsupported APFS seal hash %#x", kind)
++	}
++}
++
+@@ -247,2 +297,2 @@
+-// must match its SHA-256.
+-func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
++// must match the seal's hash of it.
++func (r *Reader) treeBlock(address uint64, hash []byte) (*readerBlock, error) {
+@@ -255 +305 @@
+-			block.sum, block.summed = sha256.Sum256(block.data), true
++			block.sum, block.summed = r.sum(block.data), true
+@@ -261 +311 @@
+-	return block.data, nil
++	return block, nil
+@@ -289,0 +340,12 @@
++// Hold the parsed records for the lifetime of the validated block.
++func (b *readerBlock) parseNode() (readerNode, error) {
++	if b.node != nil {
++		return *b.node, nil
++	}
++	n, err := parseReaderNode(b.data)
++	if err == nil {
++		b.node = &n
++	}
++	return n, err
++}
++
+@@ -350 +412 @@
+-		data, err := r.block(root)
++		block, err := r.load(root, false)
+@@ -354 +416 @@
+-		node, err := parseReaderNode(data)
++		node, err := block.parseNode()
+@@ -401 +463 @@
+-	data, err := r.treeBlock(address, hash)
++	block, err := r.treeBlock(address, hash)
+@@ -405 +467 @@
+-	node, err := parseReaderNode(data)
++	node, err := block.parseNode()
+@@ -1044,0 +1107,27 @@
++// zlibResourceChunks bounds each encoded length at readerChunkSize + 1.
++var encodedPool = sync.Pool{New: func() any { return new([readerChunkSize + 1]byte) }}
++
++func (r *compressedReader) inflateChunk(index int, dst []byte) error {
++	chunk := r.chunks[index]
++	buf := encodedPool.Get().(*[readerChunkSize + 1]byte)
++	defer encodedPool.Put(buf)
++	src := buf[:chunk.length]
++	if err := readFull(r.source, src, chunk.offset); err != nil {
++		return err
++	}
++	if src[0]&15 == 15 { // stored block, including its one-byte marker
++		if len(src)-1 != len(dst) {
++			return fmt.Errorf("zlib stored size mismatch")
++		}
++		copy(dst, src[1:])
++		return nil
++	}
++	// uncompress verifies the stream checksum and rejects excess output.
++	n := C.uLongf(len(dst))
++	status := C.uncompress((*C.Bytef)(unsafe.Pointer(&dst[0])), &n, (*C.Bytef)(unsafe.Pointer(&src[0])), C.uLong(len(src)))
++	if status != C.Z_OK || int(n) != len(dst) {
++		return fmt.Errorf("zlib chunk %d: status %d, decoded %d bytes, want %d", index, status, n, len(dst))
++	}
++	return nil
++}
++
+@@ -1054 +1143,13 @@
+-		data, err := r.chunk(int(off / readerChunkSize))
++		// Sequential extraction consumes each whole chunk once. Inflate it
++		// into the caller's buffer instead of allocating and caching a copy.
++		index := int(off / readerChunkSize)
++		size := int(min(int64(readerChunkSize), r.size-off))
++		if r.method == cmpRsrcZlib && off%readerChunkSize == 0 && len(p)-n >= size {
++			if err := r.inflateChunk(index, p[n:n+size]); err != nil {
++				return n, err
++			}
++			n += size
++			off += int64(size)
++			continue
++		}
++		data, err := r.chunk(index)
+--- a/reader_test.go
++++ b/reader_test.go
+@@ -672,0 +673,15 @@
++	// Read full chunks into a single destination, including the short final one.
++	whole := make([]byte, file.Size)
++	want := bytes.Join([][]byte{plain, stored[1:], []byte("END")}, nil)
++	if n, err := file.ReadAt(whole, 0); err != nil || n != len(want) || !bytes.Equal(whole, want) {
++		t.Fatalf("full zlib read: %d, %v", n, err)
++	}
++	bad := bytes.Clone(fork)
++	bad[dataOffset+4+4+8*len(blocks)+buf.Len()-1] ^= 1 // Adler-32
++	corrupt, err := open(bad)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if n, err := corrupt.ReadAt(whole, 0); n != 0 || err == nil {
++		t.Fatalf("invalid zlib checksum: %d, %v", n, err)
++	}
