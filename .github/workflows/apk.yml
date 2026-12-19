@@ -328,7 +328,7 @@ jobs:
       - name: APK
         id: apk
         run: |
-          scripts/build-apk.sh | tee build/apk.log
+          VERSION_NAME="0.10-mt6878-$(git rev-parse --short HEAD)" scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
