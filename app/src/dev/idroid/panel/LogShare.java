@@ -41,6 +41,7 @@ final class LogShare {
     static File collect(Context c) throws IOException {
         return archive(LogProvider.dir(c), out -> {
             File home = Kernel.home(c);
+            text(out, "summary.txt", buildSummary(home));
             text(out, "device.txt", "Collected " + new Date() + "\n\n" + SettingsActivity.device(c)
                     + "- Saved IPv4 default route: " + NetworkSummary.ipv4(new File(home, "network-v4"))
                     + "\n\n" + listing(home));
@@ -52,14 +53,147 @@ final class LogShare {
         });
     }
 
-    // A small, editable alternative to an archive. No logcat, crash reports or file listing.
+    // A short, human-readable summary with all key GPU/memory metrics (full logs stay in the ZIP).
     static String excerpt(Context c) {
         File home = Kernel.home(c);
-        StringBuilder text = new StringBuilder(SettingsActivity.device(c));
-        appendExcerpt(text, new File(home, "gpu-probe.log"), 8192);
-        appendExcerpt(text, new File(home, "ikernel.log"), 24576);
-        return text.toString();
+        return SettingsActivity.device(c) + "\n" + buildSummary(home);
     }
+
+    /** Builds a compact (~15-line) summary of the latest gpu-host.log and ikernel.log metrics. */
+    static String buildSummary(File home) {
+        StringBuilder out = new StringBuilder("=== iDroid Ringkasan ===\n");
+        String gpu = readTail(new File(home, "gpu-host.log"), 2 << 20);
+        String kern = readTail(new File(home, "ikernel.log"), 512 << 10);
+        if (gpu.isEmpty()) {
+            out.append("GPU: gpu-host.log kosong / belum ada\n");
+        } else {
+            String ahb = lastLineContaining(gpu, "ahb-region:");
+            String disp = lastLineContaining(gpu, "gpu-host: the display:");
+            String hint = lastLineContaining(gpu, "the frame hint:");
+            String blk = lastLineContaining(gpu, "16m-block:");
+            String pass = lastLineContaining(gpu, "passes over ");
+            String flush = lastLineContaining(gpu, "large-flush:");
+            String settle = lastLineContaining(gpu, "large-settle:");
+            String counts = lastLineContaining(gpu, "degradation counts:");
+            int planeRef = countOccurrences(gpu, "plane-layout refused:");
+
+            if (ahb != null) out.append("BAR2: ").append(trimPrefix(ahb, "ahb-region:")).append('\n');
+            if (disp != null) out.append("Display: ").append(trimPrefix(disp, "the display:")).append('\n');
+            if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');
+            if (blk != null) out.append("BAR2-block: ").append(trimPrefix(blk, "16m-block:")).append('\n');
+            if (pass != null) out.append("Pass: ").append(trimPrefix(pass, "passes over ")).append('\n');
+            if (flush != null) out.append("FlushLog: ").append(trimPrefix(flush, "large-flush:")).append('\n');
+            if (settle != null) out.append("SettleLog: ").append(trimPrefix(settle, "large-settle:")).append('\n');
+            out.append("PlaneRefused: ").append(planeRef).append('\n');
+
+            if (counts != null) {
+                long fBytes = metric(counts, "rt-shared-flushed-bytes");
+                long fNs = metric(counts, "rt-shared-flush-ns");
+                long iBytes = metric(counts, "rt-shared-invalidated-bytes");
+                long iNs = metric(counts, "rt-shared-invalidate-ns");
+                long overN = metric(counts, "rt-over-copies");
+                long overB = metric(counts, "rt-over-copy-bytes");
+                long homeMoves = metric(counts, "rt-home-moves");
+                long barriers = metric(counts, "rt-submit-barriers");
+                long fills = metric(counts, "rt-fills-cache-view");
+                long dls = metric(counts, "rt-downloads-cache-view");
+                long surfRef = metric(counts, "rt-shape-in-place-refused-no-import");
+                long pipeNs = metric(counts, "rt-pipeline-creation-ns");
+                long makeNs = metric(counts, "rt-render-content-make-ns");
+                long transNs = metric(counts, "rt-translation-ns");
+
+                out.append(String.format(Locale.ROOT,
+                        "Coherence: flush=%.1fMB(%.1fms) inv=%.1fMB(%.1fms)\n",
+                        mb(fBytes), ms(fNs), mb(iBytes), ms(iNs)));
+                out.append(String.format(Locale.ROOT,
+                        "TexCopy: %d (%.1fMB) | homeMoves=%d barriers=%d\n",
+                        overN, mb(overB), homeMoves, barriers));
+                out.append(String.format(Locale.ROOT,
+                        "SurfCopy: fill=%d dl=%d refusedNoImport=%d\n",
+                        fills, dls, surfRef));
+                out.append(String.format(Locale.ROOT,
+                        "Compile: pipe=%.2fs make=%.2fs trans=%.2fs\n",
+                        pipeNs / 1e9, makeNs / 1e9, transNs / 1e9));
+            } else {
+                out.append("Stats60s: belum muncul (tunggu iOS jalan >1 menit)\n");
+                out.append("--- gpu-host.log (5 baris akhir) ---\n");
+                out.append(lastLines(gpu, 5));
+            }
+        }
+        if (!kern.isEmpty()) {
+            int kills = countOccurrences(kern, "jetsam: killed");
+            String jet = lastLineContaining(kern, "jetsam:");
+            out.append("Jetsam: kills=").append(kills);
+            if (jet != null) out.append(" | ").append(trimPrefix(jet, "jetsam:"));
+            out.append('\n');
+        }
+        return out.toString();
+    }
+
+    private static String readTail(File file, int maxBytes) {
+        if (!file.isFile()) return "";
+        try (RandomAccessFile r = new RandomAccessFile(file, "r")) {
+            long len = r.length();
+            long start = Math.max(0, len - maxBytes);
+            byte[] buf = new byte[(int) (len - start)];
+            r.seek(start);
+            r.readFully(buf);
+            return new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            return "";
+        }
+    }
+
+    private static String lastLineContaining(String text, String needle) {
+        int idx = text.lastIndexOf(needle);
+        if (idx < 0) return null;
+        int start = text.lastIndexOf('\n', idx) + 1;
+        int end = text.indexOf('\n', idx);
+        if (end < 0) end = text.length();
+        return text.substring(start, end).trim();
+    }
+
+    private static String lastLines(String text, int count) {
+        String s = text.endsWith("\n") ? text.substring(0, text.length() - 1) : text;
+        int idx = s.length();
+        for (int i = 0; i < count && idx > 0; i++) {
+            int nl = s.lastIndexOf('\n', idx - 1);
+            if (nl < 0) { idx = 0; break; }
+            idx = nl;
+        }
+        return s.substring(idx == 0 ? 0 : idx + 1) + "\n";
+    }
+
+    private static int countOccurrences(String text, String needle) {
+        int count = 0, pos = 0;
+        while ((pos = text.indexOf(needle, pos)) >= 0) {
+            count++;
+            pos += needle.length();
+        }
+        return count;
+    }
+
+    private static String trimPrefix(String line, String marker) {
+        int i = line.indexOf(marker);
+        return (i >= 0 ? line.substring(i + marker.length()) : line).trim();
+    }
+
+    private static long metric(String line, String key) {
+        int i = line.indexOf(key + " ");
+        if (i < 0) return -1;
+        int p = i + key.length() + 1;
+        int end = p;
+        while (end < line.length() && Character.isDigit(line.charAt(end))) end++;
+        if (end == p) return -1;
+        try {
+            return Long.parseLong(line.substring(p, end));
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    private static double mb(long bytes) { return bytes < 0 ? -1 : bytes / 1048576.0; }
+    private static double ms(long nanos) { return nanos < 0 ? -1 : nanos / 1e6; }
 
     // At most 100 lines per file. Read one extra byte to recognize an exact line boundary.
     static void appendExcerpt(StringBuilder text, File file, int limit) {
