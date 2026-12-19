@@ -13,7 +13,7 @@ Signed-off-by: iDroid <idroid@localhost>
  1 file changed, 43 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 98e6f34aaef9d4cfab464829fe6211dbe3042ae8..385fbc796d70db3ac12a4d51c348d1bd3076292a 100644
+index 98e6f34aaef9d4cfab464829fe6211dbe3042ae8..51fa93c120b0d9cfaa39378972b99495fa867662 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -192,6 +192,49 @@ impl Imports {
@@ -58,8 +58,8 @@ index 98e6f34aaef9d4cfab464829fe6211dbe3042ae8..385fbc796d70db3ac12a4d51c348d1bd
 +            );
 +            for (idx, mt) in memory.memory_types_as_slice().iter().enumerate() {
 +                eprintln!(
-+                    "metal2vulkan: mem_type[{}]: heap={} flags={:?}",
-+                    idx, mt.heap_index, mt.property_flags
++                    "metal2vulkan: mem_type[{}]: heap={} flags=0x{:x}",
++                    idx, mt.heap_index, mt.property_flags.as_raw()
 +                );
 +            }
 +        }
