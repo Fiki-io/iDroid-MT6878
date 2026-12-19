@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sat, 19 Dec 2026 20:13:39 +0000
+Subject: [PATCH] heap: register live ranges on large non-coherent imports
+
+Register each RtHeap's (offset, size) with its backing rt::Block on
+creation and remove it on drop so metal2vulkan's unbound coherence
+maintenance covers live BAR2 heaps without flushing the unused tail of
+the 1 GiB BAR2 dma-buf import.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/heap.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+index 15f07d4082084fa1f0a2a36fd9c6dfde5cb31313..742e492c60e1979a9307e25954ac3a79ed0b3e55 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+@@ -165,6 +165,7 @@ impl Drop for RtHeap {
+     /// records its range's release in its device's history where a table named it
+     /// (`super::fault`), then runs its deallocator.
+     fn drop(&mut self) {
++        self.block.remove_live_range(self.offset, self.size);
+         super::handler_times::released("heap", || self.size);
+         let id = self.named.id();
+         if id != 0 {
+@@ -414,6 +415,7 @@ fn heap(
+     options: u64,
+     deallocator: Option<NoCopyDeallocator>,
+ ) -> RtObj<RtHeap> {
++    block.add_live_range(offset, size);
+     RtObj::new(RtHeap {
+         named: super::fault::Named::default(),
+         block_address,

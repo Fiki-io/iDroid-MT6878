@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sat, 19 Dec 2026 20:13:39 +0000
+Subject: [PATCH] Runtime: flush only live ranges of large non-coherent imports
+
+Track refcounted live buffer and heap byte ranges on non-coherent
+imported blocks of 32 MiB or larger (such as the 1 GiB BAR2 dma-buf on
+Android ARM64 Mali). Unbound coherence flushes and invalidates iterate
+only the merged live spans instead of the entire block length, avoiding
+full-1-GiB cache maintenance on every writes_unbound/reads_unbound commit.
+
+Also extend the capped 16m-block diagnostic line to report live_mib and
+merged span count.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/block.rs     |  15 +++
+ crates/metal2vulkan-runtime/src/buffer.rs    |   2 +
+ crates/metal2vulkan-runtime/src/coherence.rs |  42 +++++--
+ crates/metal2vulkan-runtime/src/memory.rs    | 110 ++++++++++++++++++-
+ 4 files changed, 158 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/block.rs b/crates/metal2vulkan-runtime/src/block.rs
+index dc6468219532500b9331681a39f8e88624f3f7cd..88531f9bfc0a878ed9b19063485d7d69d556ec38 100644
+--- a/crates/metal2vulkan-runtime/src/block.rs
++++ b/crates/metal2vulkan-runtime/src/block.rs
+@@ -75,6 +75,21 @@ impl Block {
+         })
+     }
+ 
++    /// Records `[offset, offset + len)` as a live allocation inside a large non-coherent
++    /// imported block so unbound coherence maintenance covers only live ranges.
++    pub fn add_live_range(&self, offset: u64, len: u64) {
++        if let Some(block) = self.claim.block() {
++            block.add_live_range(offset, len);
++        }
++    }
++
++    /// Releases a range previously registered with [`Self::add_live_range`].
++    pub fn remove_live_range(&self, offset: u64, len: u64) {
++        if let Some(block) = self.claim.block() {
++            block.remove_live_range(offset, len);
++        }
++    }
++
+     /// Whether the block is of `core`'s device.
+     pub(crate) fn is_of(&self, core: &Arc<Core>) -> bool {
+         Weak::as_ptr(&self.claim.core) == Arc::as_ptr(core)
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index bbf9eca4a6e059cbdd81c597e5698acf2315e748..5397000e5688a38b5a45f8e327aeb267dbc7c49c 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -151,6 +151,7 @@ impl BufferInner {
+ 
+ impl Drop for BufferInner {
+     fn drop(&mut self) {
++        self.block.remove_live_range(self.offset, self.length);
+         let core = &self.core;
+         core.ids.give_back(self.id);
+         core.counters.fall(Gauge::Buffers);
+@@ -514,6 +515,7 @@ impl BufferInner {
+         core.counters.rise(Gauge::Buffers);
+         let gauge = block.memory.class.buffer_gauge();
+         core.counters.rise_by(gauge, length);
++        block.add_live_range(offset, length);
+         let place = (heap.as_ref())
+             .map(|heap| Placement::new(heap, offset, offset.saturating_add(length), None));
+         Arc::new(BufferInner {
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 26e8191b139d220f825986dabaeafad2151bcb88..5220e16edb55891fa3798d58e74ad94964941e72 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -181,6 +181,24 @@ impl Range {
+     }
+ }
+ 
++/// Appends coherence ranges for `block`: only its merged live buffer/heap spans when it tracks
++/// sub-ranges (large non-coherent imports such as the 1 GiB BAR2 dma-buf), otherwise the whole
++/// block.
++fn extend_block_ranges(block: &crate::memory::Block, atom: u64, out: &mut Vec<Range>) {
++    if let Some(live) = &block.live_ranges {
++        let mut ranges = lock(live);
++        for &(start, end) in ranges.merged() {
++            if let Some(range) = Range::of_block(&block.memory, start, end - start, atom) {
++                out.push(range);
++            }
++        }
++        return;
++    }
++    if let Some(range) = Range::of_block(&block.memory, 0, block.memory.len, atom) {
++        out.push(range);
++    }
++}
++
+ /// Puts `ranges` in order, in place, each pair that meets or touches in one allocation made one.
+ pub(crate) fn merge(ranges: &mut Vec<Range>) {
+     ranges.sort_unstable();
+@@ -288,26 +306,30 @@ impl Ranges {
+             .collect();
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+-            let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
+-            if (!declared || writes_unbound || reads_unbound) && block.memory.len >= (16 << 20) {
++            let need_write = !declared || writes_unbound;
++            let need_read = reads_unbound;
++            if (need_write || need_read) && block.memory.len >= (16 << 20) {
+                 use std::sync::atomic::{AtomicUsize, Ordering};
+                 static LOGGED_BLK: AtomicUsize = AtomicUsize::new(0);
+                 if LOGGED_BLK.fetch_add(1, Ordering::Relaxed) < 6 {
++                    let (live_bytes, spans) = block.live_summary();
+                     eprintln!(
+-                        "metal2vulkan: 16m-block: len_mib={:.2} declared={declared} writes_unbound={writes_unbound} reads_unbound={reads_unbound}",
++                        "metal2vulkan: 16m-block: len_mib={:.2} live_mib={:.2} spans={} declared={declared} writes_unbound={writes_unbound} reads_unbound={reads_unbound}",
+                         block.memory.len as f64 / 1048576.0,
++                        live_bytes as f64 / 1048576.0,
++                        spans,
+                     );
+                 }
+             }
+-            if !declared || writes_unbound {
+-                written.extend(range());
+-            } else if reads_unbound {
+-                reached.extend(range());
++            if need_write {
++                extend_block_ranges(block, atom, &mut written);
++            } else if need_read {
++                extend_block_ranges(block, atom, &mut reached);
+             }
+         }
+-        let read_heaps = (read_blocks.iter())
+-            .filter_map(|block| Range::of_block(&block.memory, 0, block.memory.len, atom));
+-        reached.extend(read_heaps);
++        for block in read_blocks {
++            extend_block_ranges(block, atom, &mut reached);
++        }
+         for texture in kept.textures.iter() {
+             let range = texture.shared_range(atom);
+             if writes_unbound && texture.copied_shared() {
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 075b93509211edfd53875ab9696d88ca1374c11c..5414cc6922042a27ce281671e4695ac16ce33095 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -16,7 +16,7 @@ use crate::reaper::{Free, Job};
+ use crate::submit_calls::SubmitCalls;
+ use ash::vk;
+ use std::cell::RefCell;
+-use std::collections::{HashSet, VecDeque};
++use std::collections::{BTreeMap, HashSet, VecDeque};
+ use std::panic::{self, AssertUnwindSafe};
+ use std::ptr::NonNull;
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+@@ -754,6 +754,78 @@ pub(crate) struct Block {
+     pub(crate) announced: AtomicBool,
+     /// Live indexed textures and views in this heap block, by padded plane format.
+     pub(crate) padded_planes: [AtomicUsize; 2],
++    /// Refcounted live buffer/heap byte ranges inside a large non-coherent imported block (such
++    /// as a 1 GiB BAR2 dma-buf), so unbound coherence maintenance flushes and invalidates only
++    /// live allocations instead of the entire import. `None` for pool blocks and small imports.
++    pub(crate) live_ranges: Option<Mutex<LiveRanges>>,
++}
++
++/// Minimum size of a non-coherent imported block that tracks live sub-ranges for unbound
++/// coherence maintenance (small per-buffer imports keep whole-block tracking with zero overhead).
++const LIVE_RANGE_THRESHOLD: u64 = 32 << 20;
++
++/// Refcounted live byte ranges inside a large non-coherent imported block, with a lazily rebuilt
++/// sorted merged span list.
++pub(crate) struct LiveRanges {
++    limit: u64,
++    counts: BTreeMap<(u64, u64), usize>,
++    merged: Vec<(u64, u64)>,
++    dirty: bool,
++}
++
++impl LiveRanges {
++    fn new(limit: u64) -> Self {
++        Self {
++            limit,
++            counts: BTreeMap::new(),
++            merged: Vec::new(),
++            dirty: false,
++        }
++    }
++
++    fn span(&self, offset: u64, len: u64) -> Option<(u64, u64)> {
++        if len == 0 || offset >= self.limit {
++            return None;
++        }
++        let end = offset.saturating_add(len).min(self.limit);
++        (end > offset).then_some((offset, end))
++    }
++
++    fn add(&mut self, offset: u64, len: u64) {
++        let Some(key) = self.span(offset, len) else {
++            return;
++        };
++        *self.counts.entry(key).or_insert(0) += 1;
++        self.dirty = true;
++    }
++
++    fn remove(&mut self, offset: u64, len: u64) {
++        let Some(key) = self.span(offset, len) else {
++            return;
++        };
++        if let Some(count) = self.counts.get_mut(&key) {
++            if *count <= 1 {
++                self.counts.remove(&key);
++            } else {
++                *count -= 1;
++            }
++            self.dirty = true;
++        }
++    }
++
++    pub(crate) fn merged(&mut self) -> &[(u64, u64)] {
++        if self.dirty {
++            self.merged.clear();
++            for &(start, end) in self.counts.keys() {
++                match self.merged.last_mut() {
++                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
++                    _ => self.merged.push((start, end)),
++                }
++            }
++            self.dirty = false;
++        }
++        &self.merged
++    }
+ }
+ 
+ impl Block {
+@@ -772,9 +844,35 @@ impl Block {
+             dma_buf: None,
+             announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
++            live_ranges: None,
++        }
++    }
++
++    /// Records `[offset, offset + len)` as live in this block when it tracks sub-ranges.
++    pub(crate) fn add_live_range(&self, offset: u64, len: u64) {
++        if let Some(live) = &self.live_ranges {
++            lock(live).add(offset, len);
++        }
++    }
++
++    /// Releases a live range previously added with [`Self::add_live_range`].
++    pub(crate) fn remove_live_range(&self, offset: u64, len: u64) {
++        if let Some(live) = &self.live_ranges {
++            lock(live).remove(offset, len);
+         }
+     }
+ 
++    /// Total live bytes and merged span count for diagnostics.
++    pub(crate) fn live_summary(&self) -> (u64, usize) {
++        let Some(live) = &self.live_ranges else {
++            return (self.memory.len, 1);
++        };
++        let mut ranges = lock(live);
++        let merged = ranges.merged();
++        let bytes = merged.iter().map(|&(s, e)| e - s).sum();
++        (bytes, merged.len())
++    }
++
+     /// A texture over this block needs its copy in only after a write the runtime
+     /// sees. The consumer can opt a mapped block in by announcing its host writes.
+     pub(crate) fn copies_on_events(&self) -> bool {
+@@ -795,6 +893,13 @@ impl Block {
+     /// An import's block ([`import`]), whose `release` runs once its memory is freed.
+     pub(crate) fn imported(memory: Memory, core: Arc<Core>, release: Option<Release>) -> Block {
+         note(&core, &memory);
++        let live_ranges = (matches!(
++            memory.own,
++            Some(Own::Import {
++                vk_mapped: true, ..
++            })
++        ) && memory.len >= LIVE_RANGE_THRESHOLD)
++            .then(|| Mutex::new(LiveRanges::new(memory.len)));
+         Block {
+             memory,
+             core,
+@@ -808,6 +913,7 @@ impl Block {
+             dma_buf: None,
+             announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
++            live_ranges,
+         }
+     }
+ 
+@@ -835,6 +941,7 @@ impl Block {
+             dma_buf: None,
+             announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
++            live_ranges: None,
+         }
+     }
+ }
+@@ -4254,6 +4361,7 @@ pub(crate) fn sparse_block(
+         dma_buf: None,
+         announced: AtomicBool::new(false),
+         padded_planes: Default::default(),
++        live_ranges: None,
+     }
+ }
+ 
