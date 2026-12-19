@@ -8,8 +8,8 @@ Upstream-Status: Pending
 Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs |  4 ++
- crates/metal2vulkan-runtime/src/import.rs | 85 +++++++++++++++++---
- crates/metal2vulkan-runtime/src/memory.rs | 76 ++++++++++++++++-------
+ crates/metal2vulkan-runtime/src/import.rs | 85 ++++++++++++++++++++---
+ crates/metal2vulkan-runtime/src/memory.rs | 76 ++++++++++++++------
  3 files changed, 136 insertions(+), 29 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
@@ -28,7 +28,7 @@ index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..3720adf2c7ea60e6047e08214f8bd84b
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
 diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
-index 51fa93c120b0d9cfaa39378972b99495fa867662..a5273461ef24ba90d7822e24a1fc6d26d51b3638 100644
+index 51fa93c120b0d9cfaa39378972b99495fa867662..cc9afd4974cae1e4e1cfe022b6fe101f9faa5795 100644
 --- a/crates/metal2vulkan-runtime/src/import.rs
 +++ b/crates/metal2vulkan-runtime/src/import.rs
 @@ -99,6 +99,10 @@ pub(crate) struct Imports {
