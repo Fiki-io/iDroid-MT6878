@@ -75,7 +75,7 @@ index d910a9d4b12c0ebc717e55fda7ba45fafdfd2329..09a234ed135eb21a5dc3e272adfc98a9
          counters.coherence(Call::Flush(point), bytes, flush_nanos, flushed);
          counters.coherence(Call::Invalidate, bytes, invalidate_nanos, invalidated);
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..3d3c171500f5cb1681eabcde7fe036c75975981c 100644
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..bc04ddd3e3d9a9502bd2c671d5b1fd443042ca53 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -5583,6 +5583,37 @@ unsafe fn explicit_image(
@@ -104,8 +104,8 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..3d3c171500f5cb1681eabcde7fe036c7
 +                let (ao, ap) = asked.map_or((0, 0), |[p]| (p.offset, p.row_pitch));
 +                let (lo, lp) = laid.unwrap_or((0, 0));
 +                eprintln!(
-+                    "metal2vulkan: plane-layout refused: cause={cause} mode={mode} fmt={:?} {}x{} asked=({ao},{ap}) laid=({lo},{lp}) block_len={block_len} usage=0x{:x}",
-+                    info.format,
++                    "metal2vulkan: plane-layout refused: cause={cause} mode={mode} fmt={} {}x{} asked=({ao},{ap}) laid=({lo},{lp}) block_len={block_len} usage=0x{:x}",
++                    info.format.as_raw(),
 +                    info.extent.width,
 +                    info.extent.height,
 +                    info.usage.as_raw(),
