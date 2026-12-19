@@ -101,3 +101,4 @@ Runtime-discard-Memoryless-MSAA-source-attachments-o.patch
 Runtime-order-every-Mali-own-inputs-pipeline-with-no.patch
 Runtime-scope-Mali-r49p1-AFBC-and-Shared-heap-workar.patch
 Runtime-log-reason-when-host-memory-import-is-refuse.patch
+Runtime-log-external-memory-import-capabilities-and-.patch

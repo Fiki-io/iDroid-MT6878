@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sat, 19 Dec 2026 18:47:15 +0700
+Subject: [PATCH] Runtime: log external memory import capabilities and memory
+ types
+
+Log whether VK_EXT_external_memory_host, VK_KHR_external_memory_fd, VK_EXT_external_memory_dma_buf, and VK_ANDROID_external_memory_android_hardware_buffer are listed/enabled/importable along with Vulkan memory type flags.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid <idroid@localhost>
+---
+ crates/metal2vulkan-runtime/src/import.rs | 43 +++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 98e6f34aaef9d4cfab464829fe6211dbe3042ae8..385fbc796d70db3ac12a4d51c348d1bd3076292a 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -192,6 +192,49 @@ impl Imports {
+             && enabled(ash::ext::external_memory_dma_buf::NAME)
+             && importable(ImportHandle::DmaBuf))
+         .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
++        {
++            let props = unsafe { instance.enumerate_device_extension_properties(physical) }
++                .unwrap_or_default();
++            let listed = |target: &std::ffi::CStr| {
++                props
++                    .iter()
++                    .filter_map(|e| e.extension_name_as_c_str().ok())
++                    .any(|n| n == target)
++            };
++            let host_ext_listed = listed(ash::ext::external_memory_host::NAME);
++            let host_ext_enabled = enabled(ash::ext::external_memory_host::NAME);
++            let host_importable = host_ext_enabled && importable(ImportHandle::HostMemory);
++            let fd_listed = listed(ash::khr::external_memory_fd::NAME);
++            let dmabuf_listed = listed(ash::ext::external_memory_dma_buf::NAME);
++            #[cfg(unix)]
++            let dmabuf_ok = dma_buf.is_some();
++            #[cfg(not(unix))]
++            let dmabuf_ok = false;
++            let ahb_name = std::ffi::CStr::from_bytes_with_nul(
++                b"VK_ANDROID_external_memory_android_hardware_buffer\0",
++            )
++            .expect("valid CStr");
++            let ahb_listed = listed(ahb_name);
++            let align = host.as_ref().map(|(_, a)| *a).unwrap_or(0);
++            eprintln!(
++                "metal2vulkan: imports: host(listed={} enabled={} importable={} align={}) fd(listed={}) dmabuf(listed={} ok={}) ahb(listed={}) types={}",
++                host_ext_listed,
++                host_ext_enabled,
++                host_importable,
++                align,
++                fd_listed,
++                dmabuf_listed,
++                dmabuf_ok,
++                ahb_listed,
++                memory.memory_type_count
++            );
++            for (idx, mt) in memory.memory_types_as_slice().iter().enumerate() {
++                eprintln!(
++                    "metal2vulkan: mem_type[{}]: heap={} flags={:?}",
++                    idx, mt.heap_index, mt.property_flags
++                );
++            }
++        }
+         let coherent = (0u32..)
+             .zip(memory.memory_types_as_slice())
+             .filter(|(_, kind)| kind.property_flags.contains(COHERENT))

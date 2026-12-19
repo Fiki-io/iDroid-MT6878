@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sat, 19 Dec 2026 18:48:43 +0700
+Subject: [PATCH] copied: print Shared CPU read probe to stderr
+
+Log the measured Shared vs RAM read bandwidth and cap via eprintln! so the result is visible in gpu-host.log without raising REIMS_VGPU_LOG.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid <idroid@localhost>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/copied.rs | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index d9e00a31ac7cc80a239d4109769afb2260557bb7..3a248bcdaba6797554b4843972df88d88499ba52 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -777,11 +777,11 @@ unsafe fn shared_reads_slow(copy: NonNull<u8>, cap: usize) -> bool {
+         let copy_ns =
+             unsafe { probe_read_min_ns(copy.as_ptr(), PROBE_BYTES, PROBE_PASSES, PROBE_ROUNDS) };
+         let slow = copy_ns >= ram_ns.saturating_mul(SLOW_RATIO) && copy_ns >= MIN_SLOW_NS;
+-        log::info!(
+-            target: "reims_vgpu_vulkan::rt_platform",
+-            "copied: Shared CPU read probe: copy {} us vs RAM {} us per 256 KiB -> shadow_reads={slow}",
++        eprintln!(
++            "reims-vgpu: copied: Shared CPU read probe: copy {} us vs RAM {} us per 256 KiB (cap {} KiB) -> shadow_reads={slow}",
+             copy_ns / 1_000,
+             ram_ns / 1_000,
++            cap / 1024,
+         );
+         slow
+     })
