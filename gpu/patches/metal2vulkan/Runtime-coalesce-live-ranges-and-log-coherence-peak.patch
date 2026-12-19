@@ -20,12 +20,12 @@ early boot calls.
 Upstream-Status: Pending
 Signed-off-by: Fiki-io <totoyu379@gmail.com>
 ---
- crates/metal2vulkan-runtime/src/coherence.rs | 61 +++++++++++++++---
- crates/metal2vulkan-runtime/src/memory.rs    | 16 +++++++++++++++++-
- 2 files changed, 66 insertions(+), 11 deletions(-)
+ crates/metal2vulkan-runtime/src/coherence.rs | 51 ++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/memory.rs    | 16 +++++-
+ 2 files changed, 61 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
-index 5220e16edb55891fa3798d58e74ad94964941e72..0000000000000000000000000000000000000000 100644
+index 5220e16edb55891fa3798d58e74ad94964941e72..1e1991b62c86057a63d2d5d8a22de303e1772c22 100644
 --- a/crates/metal2vulkan-runtime/src/coherence.rs
 +++ b/crates/metal2vulkan-runtime/src/coherence.rs
 @@ -309,10 +309,18 @@ impl Ranges {
@@ -33,11 +33,10 @@ index 5220e16edb55891fa3798d58e74ad94964941e72..00000000000000000000000000000000
              let need_read = reads_unbound;
              if (need_write || need_read) && block.memory.len >= (16 << 20) {
 -                use std::sync::atomic::{AtomicUsize, Ordering};
--                static LOGGED_BLK: AtomicUsize = AtomicUsize::new(0);
++                use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+                 static LOGGED_BLK: AtomicUsize = AtomicUsize::new(0);
 -                if LOGGED_BLK.fetch_add(1, Ordering::Relaxed) < 6 {
 -                    let (live_bytes, spans) = block.live_summary();
-+                use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-+                static LOGGED_BLK: AtomicUsize = AtomicUsize::new(0);
 +                static PEAK_LIVE: AtomicU64 = AtomicU64::new(0);
 +                let (live_bytes, spans) = block.live_summary();
 +                let prev = PEAK_LIVE.load(Ordering::Relaxed);
@@ -56,11 +55,9 @@ index 5220e16edb55891fa3798d58e74ad94964941e72..00000000000000000000000000000000
          let total = bytes(ranges);
          if total >= (1 << 20) {
 -            use std::sync::atomic::{AtomicUsize, Ordering};
--            static LOGGED_1M: AtomicUsize = AtomicUsize::new(0);
--            static LOGGED_16M: AtomicUsize = AtomicUsize::new(0);
 +            use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-+            static LOGGED_1M: AtomicUsize = AtomicUsize::new(0);
-+            static LOGGED_16M: AtomicUsize = AtomicUsize::new(0);
+             static LOGGED_1M: AtomicUsize = AtomicUsize::new(0);
+             static LOGGED_16M: AtomicUsize = AtomicUsize::new(0);
 +            static PEAK_US: AtomicU64 = AtomicU64::new(0);
 +            static LOGGED_PEAK: AtomicUsize = AtomicUsize::new(0);
 +            let flush_us = nanos / 1000;
@@ -84,11 +81,9 @@ index 5220e16edb55891fa3798d58e74ad94964941e72..00000000000000000000000000000000
          let bytes = bytes(ranges);
          if bytes >= (1 << 20) {
 -            use std::sync::atomic::{AtomicUsize, Ordering};
--            static LOGGED_S1M: AtomicUsize = AtomicUsize::new(0);
--            static LOGGED_S16M: AtomicUsize = AtomicUsize::new(0);
 +            use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-+            static LOGGED_S1M: AtomicUsize = AtomicUsize::new(0);
-+            static LOGGED_S16M: AtomicUsize = AtomicUsize::new(0);
+             static LOGGED_S1M: AtomicUsize = AtomicUsize::new(0);
+             static LOGGED_S16M: AtomicUsize = AtomicUsize::new(0);
 +            static PEAK_SUS: AtomicU64 = AtomicU64::new(0);
 +            static LOGGED_SPEAK: AtomicUsize = AtomicUsize::new(0);
 +            let flush_us = flush_nanos / 1000;
@@ -111,22 +106,22 @@ index 5220e16edb55891fa3798d58e74ad94964941e72..00000000000000000000000000000000
                  || LOGGED_S1M.fetch_add(1, Ordering::Relaxed) < 6;
              if show {
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 5414cc6922042a27ce281671e4695ac16ce33095..0000000000000000000000000000000000000000 100644
+index 5414cc6922042a27ce281671e4695ac16ce33095..bf93060e315cdc1505bc845f848d72a68bba095f 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -763,6 +763,12 @@ pub(crate) struct Block {
- /// Minimum size of a non-coherent imported block that tracks live sub-ranges for unbound
+@@ -764,6 +764,12 @@ pub(crate) struct Block {
  /// coherence maintenance (small per-buffer imports keep whole-block tracking with zero overhead).
  const LIVE_RANGE_THRESHOLD: u64 = 32 << 20;
-+
+ 
 +/// Merge adjacent live spans separated by up to 4 MiB so ARM Mali dma-buf cache syncs avoid
 +/// per-range kernel overhead from dozens of tiny non-contiguous vkMappedMemoryRange entries.
 +const LIVE_GAP_MERGE: u64 = 4 << 20;
 +/// If more than 8 spans remain after gap merging, collapse them to one bounding span.
 +const LIVE_MAX_SPANS: usize = 8;
- 
++
  /// Refcounted live byte ranges inside a large non-coherent imported block, with a lazily rebuilt
  /// sorted merged span list.
+ pub(crate) struct LiveRanges {
 @@ -818,10 +824,18 @@ impl LiveRanges {
              self.merged.clear();
              for &(start, end) in self.counts.keys() {
