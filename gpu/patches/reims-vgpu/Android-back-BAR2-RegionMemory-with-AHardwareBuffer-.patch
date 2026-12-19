@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fiki-io <Fiki-io@users.noreply.github.com>
-Date: Sat, 19 Dec 2026 20:13:06 +0700
+Date: Sat, 19 Dec 2026 21:25:27 +0700
 Subject: [PATCH] Android: back BAR2 RegionMemory with AHardwareBuffer dma-buf
 
 Upstream-Status: Pending
@@ -14,7 +14,7 @@ Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
  5 files changed, 380 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index c36c234e116fa0fbedce16303d70d0217fe44f3a..e547734f4f28228ef4fb29898241a7f91e9d053b 100644
+index 5c18c27f10b760f1170b5d75e31abcaf26f80ca3..f3494f805fad7f4195a0428398a48bf1b4dea7a1 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -59,7 +59,7 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
@@ -27,7 +27,7 @@ index c36c234e116fa0fbedce16303d70d0217fe44f3a..e547734f4f28228ef4fb29898241a7f9
  pub(crate) use host_os::allocate_aliasable;
  /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
-index ef32d82c4337b55c6873aecf1d32c0a97d78128a..f5828e76ce8bd78d9da1218b35ae7f0a1fcf083c 100644
+index 095723f4b9f33d4b8c881f63e47b1004b6d058e2..9b0b969ab34d87913a456129fd163360bc5bdc11 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
 @@ -38,7 +38,7 @@ pub(crate) use import::{learn_dma_buf_granule, views_need_files, views_past_one_
