@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sat, 19 Dec 2026 22:08:00 +0000
+Subject: [PATCH] Runtime: coalesce live ranges and log coherence peak
+
+On ARM64 Android Mali-G615, passing 31+ uncoalesced VkMappedMemoryRange
+entries from LiveRanges into vkFlushMappedMemoryRanges /
+vkInvalidateMappedMemoryRanges on the 1 GiB BAR2 dma-buf dropped cache
+maintenance throughput by >3x (45.1 GB/s -> 13.6 GB/s flush, 55.5 GB/s
+-> 17.4 GB/s invalidate; 4.66s total stall across 60s).
+
+Coalesce live spans separated by up to 4 MiB and collapse to one bounding
+span when more than 8 spans remain, restoring single-call Mali cache sync
+throughput while still skipping the unused tail of BAR2.
+
+Also log peak-flush, peak-settle, and peak >=16 MiB 16m-block records so
+the summary log surfaces the exact worst coherence stall instead of only
+early boot calls.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 61 +++++++++++++++---
+ crates/metal2vulkan-runtime/src/memory.rs    | 16 +++++++++++++++++-
+ 2 files changed, 66 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 5220e16edb55891fa3798d58e74ad94964941e72..0000000000000000000000000000000000000000 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -309,10 +309,18 @@ impl Ranges {
+             let need_write = !declared || writes_unbound;
+             let need_read = reads_unbound;
+             if (need_write || need_read) && block.memory.len >= (16 << 20) {
+-                use std::sync::atomic::{AtomicUsize, Ordering};
+-                static LOGGED_BLK: AtomicUsize = AtomicUsize::new(0);
+-                if LOGGED_BLK.fetch_add(1, Ordering::Relaxed) < 6 {
+-                    let (live_bytes, spans) = block.live_summary();
++                use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++                static LOGGED_BLK: AtomicUsize = AtomicUsize::new(0);
++                static PEAK_LIVE: AtomicU64 = AtomicU64::new(0);
++                let (live_bytes, spans) = block.live_summary();
++                let prev = PEAK_LIVE.load(Ordering::Relaxed);
++                let new_peak = live_bytes >= (16 << 20) && live_bytes > prev.saturating_add(prev / 4);
++                if new_peak {
++                    PEAK_LIVE.fetch_max(live_bytes, Ordering::Relaxed);
++                }
++                let n = LOGGED_BLK.load(Ordering::Relaxed);
++                if n < 6 || (new_peak && n < 14) {
++                    LOGGED_BLK.fetch_add(1, Ordering::Relaxed);
+                     eprintln!(
+                         "metal2vulkan: 16m-block: len_mib={:.2} live_mib={:.2} spans={} declared={declared} writes_unbound={writes_unbound} reads_unbound={reads_unbound}",
+                         block.memory.len as f64 / 1048576.0,
+@@ -438,9 +446,24 @@ impl Coherence {
+         });
+         let total = bytes(ranges);
+         if total >= (1 << 20) {
+-            use std::sync::atomic::{AtomicUsize, Ordering};
+-            static LOGGED_1M: AtomicUsize = AtomicUsize::new(0);
+-            static LOGGED_16M: AtomicUsize = AtomicUsize::new(0);
++            use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++            static LOGGED_1M: AtomicUsize = AtomicUsize::new(0);
++            static LOGGED_16M: AtomicUsize = AtomicUsize::new(0);
++            static PEAK_US: AtomicU64 = AtomicU64::new(0);
++            static LOGGED_PEAK: AtomicUsize = AtomicUsize::new(0);
++            let flush_us = nanos / 1000;
++            let prev = PEAK_US.load(Ordering::Relaxed);
++            if flush_us >= 200 && flush_us > prev.saturating_add(prev / 4) && LOGGED_PEAK.fetch_add(1, Ordering::Relaxed) < 12 {
++                PEAK_US.fetch_max(flush_us, Ordering::Relaxed);
++                let max_r = ranges.iter().map(|r| r.bytes()).max().unwrap_or(0);
++                eprintln!(
++                    "metal2vulkan: peak-flush: point={point:?} ranges={} total_mib={:.2} max_range_mib={:.2} flush_us={}",
++                    ranges.len(),
++                    total as f64 / 1048576.0,
++                    max_r as f64 / 1048576.0,
++                    flush_us,
++                );
++            }
+             let show = (total >= (16 << 20) && LOGGED_16M.fetch_add(1, Ordering::Relaxed) < 4)
+                 || LOGGED_1M.fetch_add(1, Ordering::Relaxed) < 8;
+             if show {
+@@ -490,9 +513,27 @@ impl Coherence {
+             });
+         let bytes = bytes(ranges);
+         if bytes >= (1 << 20) {
+-            use std::sync::atomic::{AtomicUsize, Ordering};
+-            static LOGGED_S1M: AtomicUsize = AtomicUsize::new(0);
+-            static LOGGED_S16M: AtomicUsize = AtomicUsize::new(0);
++            use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++            static LOGGED_S1M: AtomicUsize = AtomicUsize::new(0);
++            static LOGGED_S16M: AtomicUsize = AtomicUsize::new(0);
++            static PEAK_SUS: AtomicU64 = AtomicU64::new(0);
++            static LOGGED_SPEAK: AtomicUsize = AtomicUsize::new(0);
++            let flush_us = flush_nanos / 1000;
++            let inv_us = invalidate_nanos / 1000;
++            let total_us = flush_us.saturating_add(inv_us);
++            let prev = PEAK_SUS.load(Ordering::Relaxed);
++            if total_us >= 300 && total_us > prev.saturating_add(prev / 4) && LOGGED_SPEAK.fetch_add(1, Ordering::Relaxed) < 12 {
++                PEAK_SUS.fetch_max(total_us, Ordering::Relaxed);
++                let max_r = ranges.iter().map(|r| r.bytes()).max().unwrap_or(0);
++                eprintln!(
++                    "metal2vulkan: peak-settle: point={point:?} ranges={} total_mib={:.2} max_range_mib={:.2} flush_us={} inv_us={}",
++                    ranges.len(),
++                    bytes as f64 / 1048576.0,
++                    max_r as f64 / 1048576.0,
++                    flush_us,
++                    inv_us,
++                );
++            }
+             let show = (bytes >= (16 << 20) && LOGGED_S16M.fetch_add(1, Ordering::Relaxed) < 4)
+                 || LOGGED_S1M.fetch_add(1, Ordering::Relaxed) < 6;
+             if show {
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 5414cc6922042a27ce281671e4695ac16ce33095..0000000000000000000000000000000000000000 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -763,6 +763,12 @@ pub(crate) struct Block {
+ /// Minimum size of a non-coherent imported block that tracks live sub-ranges for unbound
+ /// coherence maintenance (small per-buffer imports keep whole-block tracking with zero overhead).
+ const LIVE_RANGE_THRESHOLD: u64 = 32 << 20;
++
++/// Merge adjacent live spans separated by up to 4 MiB so ARM Mali dma-buf cache syncs avoid
++/// per-range kernel overhead from dozens of tiny non-contiguous vkMappedMemoryRange entries.
++const LIVE_GAP_MERGE: u64 = 4 << 20;
++/// If more than 8 spans remain after gap merging, collapse them to one bounding span.
++const LIVE_MAX_SPANS: usize = 8;
+ 
+ /// Refcounted live byte ranges inside a large non-coherent imported block, with a lazily rebuilt
+ /// sorted merged span list.
+@@ -818,10 +824,18 @@ impl LiveRanges {
+             self.merged.clear();
+             for &(start, end) in self.counts.keys() {
+                 match self.merged.last_mut() {
+-                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
++                    Some(last) if start <= last.1.saturating_add(LIVE_GAP_MERGE) => {
++                        last.1 = last.1.max(end);
++                    }
+                     _ => self.merged.push((start, end)),
+                 }
+             }
++            if self.merged.len() > LIVE_MAX_SPANS {
++                let first = self.merged[0].0;
++                let last = self.merged[self.merged.len() - 1].1;
++                self.merged.clear();
++                self.merged.push((first, last));
++            }
+             self.dirty = false;
+         }
+         &self.merged

@@ -35,15 +35,13 @@ final class AudioLink {
     /** Silence after the last received PCM chunk before stopping the track to avoid underruns. */
     private static final int IDLE_MS = 80;
     /** Target jitter cushion ahead of the playback head: absorbs guest IO and frame spikes. */
-    private static final int TARGET_MS = 85;
-    /** Short silence pad used when recovering from a mid-stream underrun to avoid long gaps. */
-    private static final int REPRIME_MS = 25;
+    private static final int TARGET_MS = 75;
     /** Requested track capacity, subject to Android's minimum. */
-    private static final int BUFFER_MS = 240;
+    private static final int BUFFER_MS = 220;
     /** Discard oldest queued stream frames if total lag exceeds this threshold. */
-    private static final int MAX_LAG_MS = 340;
+    private static final int MAX_LAG_MS = 320;
     /** Upper bound on reported audio-to-haptic sync delay. */
-    private static final int MAX_SYNC_MS = 380;
+    private static final int MAX_SYNC_MS = 360;
     /** Conservative initial HAL output latency estimate until AudioTrack.getTimestamp locks in. */
     private static final int DEFAULT_HAL_MS = 25;
 
@@ -341,12 +339,12 @@ final class AudioLink {
                         }
                         long ahead = written - played;
                         if (ahead <= 0) {
-                            // Underrun after a host stall: re-prime a short pad instead of a long gap.
-                            int reprimeBytes = Math.min(cushion.length, Math.max(frame, rate * REPRIME_MS / 1000 * frame));
-                            int cw = writeFully(track, pcm, cushion, reprimeBytes);
+                            // Underrun after a host stall: re-prime the full cushion so playback
+                            // recovers smoothly instead of looping on short underruns.
+                            int cw = writeFully(track, pcm, cushion, cushion.length);
                             written += cw / frame;
-                            ahead = cw / frame;
-                            level = Math.max(ahead, target / 2f);
+                            ahead = target;
+                            level = target;
                         }
                         // Clock drift compensation when AudioTrack allows playback-rate adjustment.
                         // FastMixer tracks run at fixed native rate and reject setPlaybackRate().

@@ -62,28 +62,36 @@ final class LogShare {
     /** Builds a compact (~15-line) summary of the latest gpu-host.log and ikernel.log metrics. */
     static String buildSummary(File home) {
         StringBuilder out = new StringBuilder("=== iDroid Ringkasan ===\n");
-        String gpu = readTail(new File(home, "gpu-host.log"), 2 << 20);
+        String gpuHead = readHead(new File(home, "gpu-host.log"), 256 << 10);
+        String gpuTail = readTail(new File(home, "gpu-host.log"), 2 << 20);
         String kern = readTail(new File(home, "ikernel.log"), 512 << 10);
-        if (gpu.isEmpty()) {
+        if (gpuTail.isEmpty() && gpuHead.isEmpty()) {
             out.append("GPU: gpu-host.log kosong / belum ada\n");
         } else {
-            String ahb = lastLineContaining(gpu, "ahb-region:");
-            String disp = lastLineContaining(gpu, "gpu-host: the display:");
-            String hint = lastLineContaining(gpu, "the frame hint:");
-            String blk = lastLineContaining(gpu, "16m-block:");
-            String pass = lastLineContaining(gpu, "passes over ");
-            String flush = lastLineContaining(gpu, "large-flush:");
-            String settle = lastLineContaining(gpu, "large-settle:");
-            String counts = lastLineContaining(gpu, "degradation counts:");
-            int planeRef = countOccurrences(gpu, "plane-layout refused:");
+            String ahb = lastLineOr(gpuTail, gpuHead, "ahb-region:");
+            String disp = lastLineOr(gpuTail, gpuHead, "gpu-host: the display:");
+            String hint = lastLineOr(gpuTail, gpuHead, "the frame hint:");
+            String blk = lastLineOr(gpuTail, gpuHead, "16m-block:");
+            String pass = lastLineOr(gpuTail, gpuHead, "passes over ");
+            String flush = lastLineOr(gpuTail, gpuHead, "large-flush:");
+            String settle = lastLineOr(gpuTail, gpuHead, "large-settle:");
+            String peakFlush = lastLineOr(gpuTail, gpuHead, "peak-flush:");
+            String peakSettle = lastLineOr(gpuTail, gpuHead, "peak-settle:");
+            String counts = lastLineOr(gpuTail, gpuHead, "degradation counts:");
+            int planeRef = countOccurrences(gpuTail, "plane-layout refused:");
+            if (planeRef == 0 && !gpuHead.equals(gpuTail)) {
+                planeRef = countOccurrences(gpuHead, "plane-layout refused:");
+            }
 
             if (ahb != null) out.append("BAR2: ").append(trimPrefix(ahb, "ahb-region:")).append('\n');
             if (disp != null) out.append("Display: ").append(trimPrefix(disp, "the display:")).append('\n');
             if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');
             if (blk != null) out.append("BAR2-block: ").append(trimPrefix(blk, "16m-block:")).append('\n');
             if (pass != null) out.append("Pass: ").append(trimPrefix(pass, "passes over ")).append('\n');
-            if (flush != null) out.append("FlushLog: ").append(trimPrefix(flush, "large-flush:")).append('\n');
-            if (settle != null) out.append("SettleLog: ").append(trimPrefix(settle, "large-settle:")).append('\n');
+            if (peakFlush != null) out.append("PeakFlush: ").append(trimPrefix(peakFlush, "peak-flush:")).append('\n');
+            else if (flush != null) out.append("FlushLog: ").append(trimPrefix(flush, "large-flush:")).append('\n');
+            if (peakSettle != null) out.append("PeakSettle: ").append(trimPrefix(peakSettle, "peak-settle:")).append('\n');
+            else if (settle != null) out.append("SettleLog: ").append(trimPrefix(settle, "large-settle:")).append('\n');
             out.append("PlaneRefused: ").append(planeRef).append('\n');
 
             if (counts != null) {
@@ -91,16 +99,16 @@ final class LogShare {
                 long fNs = metric(counts, "rt-shared-flush-ns");
                 long iBytes = metric(counts, "rt-shared-invalidated-bytes");
                 long iNs = metric(counts, "rt-shared-invalidate-ns");
-                long overN = metric(counts, "rt-over-copies");
-                long overB = metric(counts, "rt-over-copy-bytes");
-                long homeMoves = metric(counts, "rt-home-moves");
-                long barriers = metric(counts, "rt-submit-barriers");
-                long fills = metric(counts, "rt-fills-cache-view");
-                long dls = metric(counts, "rt-downloads-cache-view");
-                long surfRef = metric(counts, "rt-shape-in-place-refused-no-import");
-                long pipeNs = metric(counts, "rt-pipeline-creation-ns");
-                long makeNs = metric(counts, "rt-render-content-make-ns");
-                long transNs = metric(counts, "rt-translation-ns");
+                long overN = Math.max(0, metric(counts, "rt-over-copies"));
+                long overB = Math.max(0, metric(counts, "rt-over-copy-bytes"));
+                long homeMoves = Math.max(0, metric(counts, "rt-home-moves"));
+                long barriers = Math.max(0, metric(counts, "rt-submit-barriers"));
+                long fills = Math.max(0, metric(counts, "rt-fills-cache-view"));
+                long dls = Math.max(0, metric(counts, "rt-downloads-cache-view"));
+                long surfRef = Math.max(0, metric(counts, "rt-shape-in-place-refused-no-import"));
+                long pipeNs = Math.max(0, metric(counts, "rt-pipeline-creation-ns"));
+                long makeNs = Math.max(0, metric(counts, "rt-render-content-make-ns"));
+                long transNs = Math.max(0, metric(counts, "rt-translation-ns"));
 
                 out.append(String.format(Locale.ROOT,
                         "Coherence: flush=%.1fMB(%.1fms) inv=%.1fMB(%.1fms)\n",
@@ -117,7 +125,7 @@ final class LogShare {
             } else {
                 out.append("Stats60s: belum muncul (tunggu iOS jalan >1 menit)\n");
                 out.append("--- gpu-host.log (5 baris akhir) ---\n");
-                out.append(lastLines(gpu, 5));
+                out.append(lastLines(gpuTail.isEmpty() ? gpuHead : gpuTail, 5));
             }
         }
         if (!kern.isEmpty()) {
@@ -128,6 +136,24 @@ final class LogShare {
             out.append('\n');
         }
         return out.toString();
+    }
+
+    private static String lastLineOr(String tail, String head, String needle) {
+        String hit = lastLineContaining(tail, needle);
+        return hit != null ? hit : lastLineContaining(head, needle);
+    }
+
+    private static String readHead(File file, int maxBytes) {
+        if (!file.isFile()) return "";
+        try (RandomAccessFile r = new RandomAccessFile(file, "r")) {
+            long len = r.length();
+            int n = (int) Math.min(len, maxBytes);
+            byte[] buf = new byte[n];
+            r.readFully(buf);
+            return new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            return "";
+        }
     }
 
     private static String readTail(File file, int maxBytes) {
