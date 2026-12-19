@@ -104,3 +104,4 @@ Runtime-log-reason-when-host-memory-import-is-refuse.patch
 Runtime-log-external-memory-import-capabilities-and-.patch
 Runtime-allow-non-coherent-dma-buf-imports-on-ARM64-.patch
 Runtime-log-plane-layout-refusals-and-large-non-cohe.patch
+Runtime-bind-non-attachment-Mali-dma-buf-textures-in.patch

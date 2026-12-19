@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sat, 19 Dec 2026 19:29:03 +0000
+Subject: [PATCH] Runtime: bind non-attachment Mali dma-buf textures in-block
+ at offset 0
+
+On ARM64 Android Mali proprietary drivers, explicit DRM_FORMAT_MOD_LINEAR
+dma-buf images with non-zero pPlaneLayouts[0].offset (~143 MiB in the 1 GiB
+BAR2 AHB dma-buf) fail vkCreateImage with
+VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT, forcing every
+sampled texture over BAR2 to fall back to CPU/GPU copies (34,098 copies /
+2.51 GB over 60s).
+
+Use Explicit::InBlock (plane offset 0, vkBindImageMemory at base + at,
+with restore_limit bounded by buffer length) for non-attachment,
+non-storage Laid::DmaBuf explicit images when non_coherent_dmabuf_import
+is enabled, reusing the existing BAR2 dma-buf import with zero extra dup()
+or allocations. Render targets and storage images keep optimal AFBC memory.
+
+Also log the first 6 >=16 MiB whole-block coherence triggers
+(declared/writes_unbound/reads_unbound) to pinpoint the 23.3 GB flush path.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 10 ++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs   |  8 +++++++-
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 09a234ed135eb21a5dc3e272adfc98a91cd68d0a..26e8191b139d220f825986dabaeafad2151bcb88 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -289,6 +289,16 @@ impl Ranges {
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+             let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
++            if (!declared || writes_unbound || reads_unbound) && block.memory.len >= (16 << 20) {
++                use std::sync::atomic::{AtomicUsize, Ordering};
++                static LOGGED_BLK: AtomicUsize = AtomicUsize::new(0);
++                if LOGGED_BLK.fetch_add(1, Ordering::Relaxed) < 6 {
++                    eprintln!(
++                        "metal2vulkan: 16m-block: len_mib={:.2} declared={declared} writes_unbound={writes_unbound} reads_unbound={reads_unbound}",
++                        block.memory.len as f64 / 1048576.0,
++                    );
++                }
++            }
+             if !declared || writes_unbound {
+                 written.extend(range());
+             } else if reads_unbound {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bc04ddd3e3d9a9502bd2c671d5b1fd443042ca53..d43ed7bc2c30daef814c4e095e0a8dcda46f4bf5 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5963,8 +5963,13 @@ fn over_bind(
+     let rows = u64::from(d.height) * bytes_per_row;
+     let buffer_tail = buffer.length() - offset;
+     let reach = render_reach(rows, buffer_tail);
+-    let restore_limit = matches!(laid, Some(Laid::HostMemory { .. })).then_some(buffer_tail);
+     let (explicit, span) = match laid {
++        Some(Laid::DmaBuf { explicit: true, .. })
++            if core.imports.non_coherent_dmabuf_import
++                && explicit_host_usage_allowed(plan.linear_usage()) =>
++        {
++            (Explicit::InBlock, None)
++        }
+         Some(Laid::DmaBuf { explicit: true, .. }) => match dma_buf_fd(buffer) {
+             Some(fd) => (Explicit::DmaBuf(fd), Some(reach)),
+             None => (Explicit::None, None),
+@@ -5972,6 +5977,7 @@ fn over_bind(
+         Some(Laid::HostMemory { explicit: true, .. }) => (Explicit::InBlock, None),
+         _ => (Explicit::None, None),
+     };
++    let restore_limit = matches!(explicit, Explicit::InBlock).then_some(buffer_tail);
+     OverBind {
+         bind: Bind::InPlace {
+             memory: memory.device_memory(),
