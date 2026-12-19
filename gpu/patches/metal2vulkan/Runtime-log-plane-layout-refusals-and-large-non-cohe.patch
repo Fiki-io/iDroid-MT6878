@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sat, 19 Dec 2026 18:57:37 +0000
+Subject: [PATCH] Runtime: log plane-layout refusals and large non-coherent
+ flushes
+
+Log up to 16 unique (cause, format) explicit DRM_FORMAT_MOD_LINEAR
+plane-layout rejections (PastDmaBuf, Refused, Moved) with asked vs laid
+offset/row_pitch, and rate-limited >=1 MiB / >=16 MiB coherence flush
+and settle calls, so Mali-G615 copy and cache-flush spikes can be fixed
+from exact device evidence.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 38 +++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs   | 34 ++++++++++++++++++
+ 2 files changed, 71 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index d910a9d4b12c0ebc717e55fda7ba45fafdfd2329..09a234ed135eb21a5dc3e272adfc98a91cd68d0a 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -404,8 +404,26 @@ impl Coherence {
+             let failed = core.device.flush_mapped_memory_ranges(mapped).is_err();
+             (failed, host_time().saturating_sub(called))
+         });
++        let total = bytes(ranges);
++        if total >= (1 << 20) {
++            use std::sync::atomic::{AtomicUsize, Ordering};
++            static LOGGED_1M: AtomicUsize = AtomicUsize::new(0);
++            static LOGGED_16M: AtomicUsize = AtomicUsize::new(0);
++            let show = (total >= (16 << 20) && LOGGED_16M.fetch_add(1, Ordering::Relaxed) < 4)
++                || LOGGED_1M.fetch_add(1, Ordering::Relaxed) < 8;
++            if show {
++                let max_r = ranges.iter().map(|r| r.bytes()).max().unwrap_or(0);
++                eprintln!(
++                    "metal2vulkan: large-flush: point={point:?} ranges={} total_mib={:.2} max_range_mib={:.2} flush_us={}",
++                    ranges.len(),
++                    total as f64 / 1048576.0,
++                    max_r as f64 / 1048576.0,
++                    nanos / 1000,
++                );
++            }
++        }
+         let call = Call::Flush(point);
+-        core.counters.coherence(call, bytes(ranges), nanos, failed);
++        core.counters.coherence(call, total, nanos, failed);
+     }
+ 
+     /// Flushes `ranges`, then invalidates them (`vkInvalidateMappedMemoryRanges`), at `point`,
+@@ -439,6 +457,24 @@ impl Coherence {
+                 ]
+             });
+         let bytes = bytes(ranges);
++        if bytes >= (1 << 20) {
++            use std::sync::atomic::{AtomicUsize, Ordering};
++            static LOGGED_S1M: AtomicUsize = AtomicUsize::new(0);
++            static LOGGED_S16M: AtomicUsize = AtomicUsize::new(0);
++            let show = (bytes >= (16 << 20) && LOGGED_S16M.fetch_add(1, Ordering::Relaxed) < 4)
++                || LOGGED_S1M.fetch_add(1, Ordering::Relaxed) < 6;
++            if show {
++                let max_r = ranges.iter().map(|r| r.bytes()).max().unwrap_or(0);
++                eprintln!(
++                    "metal2vulkan: large-settle: point={point:?} ranges={} total_mib={:.2} max_range_mib={:.2} flush_us={} inv_us={}",
++                    ranges.len(),
++                    bytes as f64 / 1048576.0,
++                    max_r as f64 / 1048576.0,
++                    flush_nanos / 1000,
++                    invalidate_nanos / 1000,
++                );
++            }
++        }
+         let counters = &core.counters;
+         counters.coherence(Call::Flush(point), bytes, flush_nanos, flushed);
+         counters.coherence(Call::Invalidate, bytes, invalidate_nanos, invalidated);
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..3d3c171500f5cb1681eabcde7fe036c75975981c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5583,6 +5583,37 @@ unsafe fn explicit_image(
+ ) -> Result<(vk::Image, vk::SubresourceLayout), Unmade> {
+     let unfit = |cause| Err(Unmade::Unfit(OverCause::PlaneLayout(cause)));
+     let asked = explicit_planes(bind);
++    let (mode, block_len) = match bind {
++        Bind::InPlace {
++            explicit: Explicit::DmaBuf(_),
++            block_len,
++            ..
++        } => ("dmabuf", block_len),
++        Bind::InPlace {
++            explicit: Explicit::InBlock,
++            block_len,
++            ..
++        } => ("in_block", block_len),
++        _ => ("other", 0),
++    };
++    let log_plane = |cause: &str, code: u8, laid: Option<(u64, u64)>| {
++        static SEEN: std::sync::Mutex<Vec<(u8, i32)>> = std::sync::Mutex::new(Vec::new());
++        if let Ok(mut seen) = SEEN.lock() {
++            let key = (code, info.format.as_raw());
++            if seen.len() < 16 && !seen.contains(&key) {
++                seen.push(key);
++                let (ao, ap) = asked.map_or((0, 0), |[p]| (p.offset, p.row_pitch));
++                let (lo, lp) = laid.unwrap_or((0, 0));
++                eprintln!(
++                    "metal2vulkan: plane-layout refused: cause={cause} mode={mode} fmt={:?} {}x{} asked=({ao},{ap}) laid=({lo},{lp}) block_len={block_len} usage=0x{:x}",
++                    info.format,
++                    info.extent.width,
++                    info.extent.height,
++                    info.usage.as_raw(),
++                );
++            }
++        }
++    };
+     if let Bind::InPlace {
+         explicit: Explicit::DmaBuf(_),
+         base,
+@@ -5596,6 +5627,7 @@ unsafe fn explicit_image(
+             .and_then(|rows| rows.checked_add(base))
+             .and_then(|rows| rows.checked_add(at));
+         if !end.is_some_and(|end| end <= block_len) {
++            log_plane("PastDmaBuf", 1, None);
+             return unfit(PlaneLayoutCause::PastDmaBuf);
+         }
+     }
+@@ -5613,6 +5645,7 @@ unsafe fn explicit_image(
+     let image = match made {
+         Ok(image) => image,
+         Err(vk::Result::ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT) => {
++            log_plane("Refused", 2, None);
+             return unfit(PlaneLayoutCause::Refused);
+         }
+         Err(result) => return Err(Error::vulkan("vkCreateImage")(result).into()),
+@@ -5648,6 +5681,7 @@ unsafe fn explicit_image(
+     let as_asked = asked
+         .is_some_and(|[asked]| (laid.offset, laid.row_pitch) == (asked.offset, asked.row_pitch));
+     if !as_asked {
++        log_plane("Moved", 3, Some((laid.offset, laid.row_pitch)));
+         // SAFETY: nothing else holds the image, which is bound to nothing.
+         unsafe { core.device.destroy_image(image, None) };
+         return unfit(PlaneLayoutCause::Moved);
