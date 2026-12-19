@@ -1,8 +1,9 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fiki-io <Fiki-io@users.noreply.github.com>
-Date: Sat, 19 Dec 2026 20:07:01 +0700
+Date: Sat, 19 Dec 2026 20:13:06 +0700
 Subject: [PATCH] Android: back BAR2 RegionMemory with AHardwareBuffer dma-buf
 
+Upstream-Status: Pending
 Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
 ---
  crates/reims-vgpu-vulkan/src/os.rs            |   2 +-
@@ -13,7 +14,7 @@ Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
  5 files changed, 380 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index f5d7cbaf5094af31adec2e5e35f9bfd7baeb7258..2ee548abf889ba9b8ddbdcdc4fd5e4e953b21663 100644
+index c36c234e116fa0fbedce16303d70d0217fe44f3a..e547734f4f28228ef4fb29898241a7f91e9d053b 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -59,7 +59,7 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
@@ -390,10 +391,10 @@ index 7d7938ed591d31193e5c0a4f1481d2e0bd1ddca9..dd66a01e475eb5d0ae9ab912092a3823
  }
  
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index ad547bbffb8c06646e460e5478056a0d125ae1f9..aa42c74192a690a940365b84f0f4aa4d2073e549 100644
+index b5e573728de98b281a62ac308aa7c5dffee9a991..869a0d2b33b9481e3b6add8d82647ecea56d942f 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -1743,6 +1743,10 @@ fn no_copy(
+@@ -1776,6 +1776,10 @@ fn no_copy(
              }
              // A read-only buffer with no pin kept lies over a copy of its own, which drops the
              // GPU's writes ("Read-only memory").
@@ -404,7 +405,7 @@ index ad547bbffb8c06646e460e5478056a0d125ae1f9..aa42c74192a690a940365b84f0f4aa4d
              let mapping = (!o.read_only).then(|| device.known_blocks().mapping(first, length));
              match mapping.flatten() {
                  Some((block, offset)) => (block, offset, Some(Arc::clone(slot)), true),
-@@ -1826,6 +1830,64 @@ fn range_of(
+@@ -1863,6 +1867,64 @@ fn range_of(
      made.map_err(|error| rt_refused_nil(sel, &error))
  }
  
@@ -470,7 +471,7 @@ index ad547bbffb8c06646e460e5478056a0d125ae1f9..aa42c74192a690a940365b84f0f4aa4d
  /// docs, "Imports"), counted under the kind of the make running on the thread: the block, and the
  /// bytes' offset in it. Where the GPU takes no pointer to the pages, on Linux, the import is of a
 diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
-index 90518dbb9296685040d4054998a27d0999f8ad92..e69a73d865eb9de2687e4b4449d60ed965afb39f 100644
+index d49e792ae247040391bb2d4cbb7dbadf45f7649f..9f52daccf88d49f079350d74170cd5009aaec58d 100644
 --- a/crates/reims-vgpu/src/platform/rt.rs
 +++ b/crates/reims-vgpu/src/platform/rt.rs
 @@ -144,7 +144,7 @@ impl ApiPlatform for RtPlatform {

@@ -4,6 +4,7 @@ Date: Sat, 19 Dec 2026 20:05:20 +0700
 Subject: [PATCH] Runtime: allow non-coherent dma-buf imports on ARM64 Android
  Mali
 
+Upstream-Status: Pending
 Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs |  4 ++
