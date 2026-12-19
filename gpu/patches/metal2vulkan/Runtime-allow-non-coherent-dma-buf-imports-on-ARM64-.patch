@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <Fiki-io@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:05:20 +0700
+Subject: [PATCH] Runtime: allow non-coherent dma-buf imports on ARM64 Android
+ Mali
+
+Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs |  4 ++
+ crates/metal2vulkan-runtime/src/import.rs | 67 +++++++++++++++++---
+ crates/metal2vulkan-runtime/src/memory.rs | 76 ++++++++++++++++-------
+ 3 files changed, 118 insertions(+), 29 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..3720adf2c7ea60e6047e08214f8bd84b7f043965 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1251,6 +1251,10 @@ impl Device {
+             cfg!(all(target_os = "android", target_arch = "aarch64"))
+                 && coherence.is_some()
+                 && (arm_proprietary || driver == vk::DriverId::MESA_PANVK);
++        imports.non_coherent_dmabuf_import =
++            cfg!(all(target_os = "android", target_arch = "aarch64"))
++                && coherence.is_some()
++                && arm_proprietary;
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 51fa93c120b0d9cfaa39378972b99495fa867662..a5273461ef24ba90d7822e24a1fc6d26d51b3638 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -99,6 +99,10 @@ pub(crate) struct Imports {
+     /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
+     /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
+     pub(crate) non_coherent_host_import: bool,
++    /// Whether dma-buf imports may fall back to a non-coherent `HOST_VISIBLE` type mapped via
++    /// `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to aarch64 Android PIPT
++    /// caches + ARM proprietary Mali driver with active Shared coherence).
++    pub(crate) non_coherent_dmabuf_import: bool,
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+     pub(crate) dma_buf_types: DmaBufTypes,
+@@ -110,6 +114,10 @@ pub(crate) struct Imports {
+ pub(crate) struct DmaBufTypes {
+     /// The host-visible and host-coherent types, one bit each.
+     pub(crate) coherent: u32,
++    /// The host-visible types (coherent or not), one bit each.
++    pub(crate) host_visible: u32,
++    /// The host-visible and host-cached types, one bit each.
++    pub(crate) host_cached: u32,
+     /// The device-local types, one bit each.
+     pub(crate) device_local: u32,
+     /// For each type, the types of its heap, one bit each; 0 past the device's types.
+@@ -136,6 +144,10 @@ impl DmaBufTypes {
+         });
+         DmaBufTypes {
+             coherent: with(COHERENT),
++            host_visible: with(vk::MemoryPropertyFlags::HOST_VISIBLE),
++            host_cached: with(
++                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
++            ),
+             device_local: with(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+             heaps,
+         }
+@@ -266,6 +278,7 @@ impl Imports {
+             host_visible,
+             host_cached,
+             non_coherent_host_import,
++            non_coherent_dmabuf_import: false,
+             #[cfg(unix)]
+             dma_buf_types,
+         }
+@@ -608,27 +621,54 @@ pub(crate) fn dma_buf_type(
+     listed: u32,
+     types: &DmaBufTypes,
+ ) -> Result<u32, Limit> {
+-    if !shared_coherent {
+-        return Err(Limit::ImportCoherence { handle });
+-    }
++    dma_buf_type_for(handle, shared_coherent, false, offered, listed, types).map(|(index, _)| index)
++}
++
++/// Dma-buf type selection with optional non-coherent fallback (`vk_mapped = true`) for aarch64
++/// Android ARM Mali where `Coherence` maintains PIPT cache coherency across all virtual aliases.
++#[cfg(unix)]
++pub(crate) fn dma_buf_type_for(
++    handle: ImportHandle,
++    shared_coherent: bool,
++    allow_non_coherent: bool,
++    offered: u32,
++    listed: u32,
++    types: &DmaBufTypes,
++) -> Result<(u32, bool), Limit> {
+     let refused = Limit::ImportType {
+         handle,
+         offered,
+         listed,
+     };
++    if !shared_coherent {
++        if !allow_non_coherent {
++            return Err(Limit::ImportCoherence { handle });
++        }
++        let cached = offered & listed & types.host_visible & types.host_cached;
++        if cached != 0 {
++            return Ok((cached.trailing_zeros(), true));
++        }
++        let visible = offered & listed & types.host_visible;
++        if visible != 0 {
++            return Ok((visible.trailing_zeros(), true));
++        }
++        return Err(refused);
++    }
+     let first = offered.trailing_zeros();
+     let Some(&heap) = types.heaps.get(first as usize) else {
+         return Err(refused);
+     };
+     let lead = 1 << first;
+     if listed & types.coherent & lead != 0 {
+-        return Ok(first);
++        return Ok((first, false));
+     }
+     if types.device_local & lead == 0 {
+         return Err(refused);
+     }
+     let taken = offered & listed & types.coherent & types.device_local & heap;
+-    (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
++    (taken != 0)
++        .then(|| (taken.trailing_zeros(), false))
++        .ok_or(refused)
+ }
+ 
+ /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
+@@ -745,14 +785,21 @@ impl Device {
+         let offered = properties.memory_type_bits;
+         let shared_coherent = core.coherence.is_none();
+         let listed = needs.memory_type_bits;
+-        let index = dma_buf_type(
++        let (index, vk_mapped) = dma_buf_type_for(
+             handle,
+             shared_coherent,
++            core.imports.non_coherent_dmabuf_import,
+             offered,
+             listed,
+             &core.imports.dma_buf_types,
+         )
+-        .map_err(Error::Limit)?;
++        .map_err(|limit| {
++            eprintln!(
++                "metal2vulkan: dma-buf import refused: {:?} (offered=0x{:x} listed=0x{:x} non_coherent_dmabuf={})",
++                limit, offered, listed, core.imports.non_coherent_dmabuf_import
++            );
++            Error::Limit(limit)
++        })?;
+         check_size(handle, len, &needs)?;
+         // On a device that may lay a texture over the import as an explicit
+         // `DRM_FORMAT_MOD_LINEAR` image, the block's own duplicate of the fd, from which each such
+@@ -778,10 +825,14 @@ impl Device {
+         let own = Own::Import {
+             handle,
+             memory_type: index,
+-            vk_mapped: false,
++            vk_mapped,
+         };
+         match unsafe { memory::import(core, &info, handle.vk(), None, own) } {
+             Ok(memory) => {
++                eprintln!(
++                    "metal2vulkan: dma-buf import ok: type={} vk_mapped={} len={}",
++                    index, vk_mapped, len
++                );
+                 let info = memory.info();
+                 let block = memory::Block::imported(memory, Arc::clone(core), release)
+                     .holding_dma_buf(duplicate);
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 5daf25dae3042d3fc36e2b14de54946e2d1dccde..075b93509211edfd53875ab9696d88ca1374c11c 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -657,7 +657,17 @@ impl Memory {
+             allocation: self.allocation,
+             offset: self.base,
+             gpu_address: (!self.exported()).then_some(self.address),
+-            contents: self.mapping.map(Mapping::get),
++            contents: if matches!(
++                self.own,
++                Some(Own::Import {
++                    handle: crate::ImportHandle::DmaBuf,
++                    ..
++                })
++            ) {
++                None
++            } else {
++                self.mapping.map(Mapping::get)
++            },
+             device_local: self.device_local,
+         }
+     }
+@@ -3996,6 +4006,7 @@ pub(crate) unsafe fn import(
+         }));
+     }
+     let (id, allocation) = core.pool.own_numbers();
++    let mut mapping = mapping;
+     if matches!(
+         own,
+         Own::Import {
+@@ -4014,27 +4025,50 @@ pub(crate) unsafe fn import(
+                 }));
+             }
+         };
+-        // Require the driver to map the imported host pages in-place at the caller's pointer
+-        // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
+-        // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
+-        // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
+-        let expected = mapping.map(|m| m.get().as_ptr());
+-        if !expected.is_some_and(|p| p.cast() == mapped) {
+-            static MAP_MISMATCH_LOGS: std::sync::atomic::AtomicUsize =
+-                std::sync::atomic::AtomicUsize::new(0);
+-            if MAP_MISMATCH_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+-                eprintln!(
+-                    "metal2vulkan: host import refused: vkMapMemory returned {:?}, expected {:?} (type={}, len={})",
+-                    mapped, expected, info.memory_type_index, len
+-                );
++        if matches!(
++            own,
++            Own::Import {
++                handle: crate::ImportHandle::DmaBuf,
++                ..
++            }
++        ) {
++            // Non-coherent dma-buf imports on aarch64 Android PIPT caches do not need the Vulkan
++            // mapping to match a caller address: Coherence flushes/invalidates physical lines to
++            // Point of Coherency across all virtual aliases. Store the mapping on `Memory` so
++            // `coherence::Range::of_block` covers it, while `Memory::info` keeps `contents: None`.
++            let Some(ptr) = NonNull::new(mapped.cast::<u8>()) else {
++                // SAFETY: `memory` was just mapped above and nothing uses it yet.
++                unsafe { device.unmap_memory(memory) };
++                return Err(undo(Error::Limit(Limit::ImportType {
++                    handle: crate::ImportHandle::DmaBuf,
++                    offered: 1 << info.memory_type_index,
++                    listed: 1 << info.memory_type_index,
++                })));
++            };
++            mapping = Some(Mapping::new(ptr));
++        } else {
++            // Require the driver to map the imported host pages in-place at the caller's pointer
++            // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
++            // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
++            // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
++            let expected = mapping.map(|m| m.get().as_ptr());
++            if !expected.is_some_and(|p| p.cast() == mapped) {
++                static MAP_MISMATCH_LOGS: std::sync::atomic::AtomicUsize =
++                    std::sync::atomic::AtomicUsize::new(0);
++                if MAP_MISMATCH_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
++                    eprintln!(
++                        "metal2vulkan: host import refused: vkMapMemory returned {:?}, expected {:?} (type={}, len={})",
++                        mapped, expected, info.memory_type_index, len
++                    );
++                }
++                // SAFETY: `memory` was just mapped above and nothing uses it yet.
++                unsafe { device.unmap_memory(memory) };
++                return Err(undo(Error::Limit(Limit::ImportType {
++                    handle: crate::ImportHandle::HostMemory,
++                    offered: 1 << info.memory_type_index,
++                    listed: 1 << info.memory_type_index,
++                })));
+             }
+-            // SAFETY: `memory` was just mapped above and nothing uses it yet.
+-            unsafe { device.unmap_memory(memory) };
+-            return Err(undo(Error::Limit(Limit::ImportType {
+-                handle: crate::ImportHandle::HostMemory,
+-                offered: 1 << info.memory_type_index,
+-                listed: 1 << info.memory_type_index,
+-            })));
+         }
+     }
+     let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);

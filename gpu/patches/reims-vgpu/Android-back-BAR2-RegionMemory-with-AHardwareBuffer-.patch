@@ -1,0 +1,484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <Fiki-io@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:07:01 +0700
+Subject: [PATCH] Android: back BAR2 RegionMemory with AHardwareBuffer dma-buf
+
+Signed-off-by: Fiki-io <Fiki-io@users.noreply.github.com>
+---
+ crates/reims-vgpu-vulkan/src/os.rs            |   2 +-
+ crates/reims-vgpu-vulkan/src/os/linux.rs      |   2 +-
+ crates/reims-vgpu-vulkan/src/os/linux/vm.rs   | 315 ++++++++++++++++++
+ .../src/rt_platform/buffer.rs                 |  62 ++++
+ crates/reims-vgpu/src/platform/rt.rs          |   2 +-
+ 5 files changed, 380 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index f5d7cbaf5094af31adec2e5e35f9bfd7baeb7258..2ee548abf889ba9b8ddbdcdc4fd5e4e953b21663 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -59,7 +59,7 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
+ /// backing table, so a device that takes no pointer to it imports dma-bufs of its pages, on Linux
+ /// (`os/linux/vm.rs`).
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+-pub use host_os::RegionMemory;
++pub use host_os::{RegionMemory, region_dmabuf_of};
+ #[cfg(test)]
+ pub(crate) use host_os::allocate_aliasable;
+ /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index ef32d82c4337b55c6873aecf1d32c0a97d78128a..f5828e76ce8bd78d9da1218b35ae7f0a1fcf083c 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -38,7 +38,7 @@ pub(crate) use import::{learn_dma_buf_granule, views_need_files, views_past_one_
+ pub use lease::{GuestMemoryLease, lease_guest_memory};
+ pub(crate) use thread_times::{keep_thread_name, thread_times};
+ pub use threads::LinuxThreads;
+-pub use vm::{LinuxVm, RegionMemory};
++pub use vm::{LinuxVm, RegionMemory, region_dmabuf_of};
+ 
+ #[cfg(test)]
+ pub(crate) use vm::allocate_aliasable;
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+index 7d7938ed591d31193e5c0a4f1481d2e0bd1ddca9..dd66a01e475eb5d0ae9ab912092a3823c4b12ba2 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+@@ -563,14 +563,322 @@ pub(crate) fn allocate_aliasable(len: u64) -> Result<HostAddr, KernReturn> {
+ /// something first touches it. A registration, not a run: no fold of the views remaps it, and the
+ /// views' budget does not count its one mapping, which the budget's reserve covers, as it covers
+ /// the leases of the guest's RAM.
++#[derive(Debug)]
++struct AhbRegion {
++    ptr: *mut libc::c_void,
++    release: unsafe extern "C" fn(*mut libc::c_void),
++}
++
++// SAFETY: AHardwareBuffer objects are reference-counted and thread-safe for ownership transfer
++// and release across threads; the handle is only released once in Drop after unmapping.
++unsafe impl Send for AhbRegion {}
++unsafe impl Sync for AhbRegion {}
++
++impl Drop for AhbRegion {
++    fn drop(&mut self) {
++        if !self.ptr.is_null() {
++            // SAFETY: `self.ptr` was returned by `AHardwareBuffer_allocate` and nothing maps it.
++            unsafe { (self.release)(self.ptr) };
++        }
++    }
++}
++
++struct RegionDmaBuf {
++    base: u64,
++    len: u64,
++    fd: OwnedFd,
++}
++
++static REGION_DMABUFS: std::sync::Mutex<Vec<RegionDmaBuf>> = std::sync::Mutex::new(Vec::new());
++
++/// If `[addr, addr + len)` lies entirely within a live BAR2 `RegionMemory` backed by an
++/// `AHardwareBuffer` dma-buf, returns `(region_base, region_dmabuf_len, dup_fd)`.
++pub fn region_dmabuf_of(addr: u64, len: u64) -> Option<(u64, u64, OwnedFd)> {
++    let end = addr.checked_add(len)?;
++    let list = REGION_DMABUFS.lock().ok()?;
++    for entry in list.iter() {
++        let reg_end = entry.base.checked_add(entry.len)?;
++        if addr >= entry.base && end <= reg_end {
++            let dup = entry.fd.try_clone().ok()?;
++            return Some((entry.base, entry.len, dup));
++        }
++    }
++    None
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++fn mem_available_mib() -> Option<u64> {
++    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
++    for line in text.lines() {
++        if let Some(rest) = line.strip_prefix("MemAvailable:") {
++            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
++            return Some(kb / 1024);
++        }
++    }
++    None
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++fn try_alloc_ahb_region(len: u64, tail: u64) -> Option<RegionMemory> {
++    #[repr(C)]
++    struct AHardwareBufferDesc {
++        width: u32,
++        height: u32,
++        layers: u32,
++        format: u32,
++        usage: u64,
++        stride: u32,
++        rfu0: u32,
++        rfu1: u64,
++    }
++    #[repr(C)]
++    struct NativeHandle {
++        version: libc::c_int,
++        num_fds: libc::c_int,
++        num_ints: libc::c_int,
++        data: [libc::c_int; 0],
++    }
++    type AllocFn =
++        unsafe extern "C" fn(*const AHardwareBufferDesc, *mut *mut libc::c_void) -> libc::c_int;
++    type ReleaseFn = unsafe extern "C" fn(*mut libc::c_void);
++    type GetNhFn = unsafe extern "C" fn(*const libc::c_void) -> *const NativeHandle;
++
++    const AHARDWAREBUFFER_FORMAT_BLOB: u32 = 0x21;
++    const AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN: u64 = 0x3;
++    const AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN: u64 = 0x3 << 4;
++    const AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER: u64 = 1 << 24;
++    const MIN_HEADROOM_MIB: u64 = 1536;
++
++    if std::env::var_os("IDROID_NO_AHB_REGION").is_some() {
++        return None;
++    }
++    let width = u32::try_from(len).ok()?;
++    if len == 0 || len > (1u64 << 30) {
++        return None;
++    }
++    let need_mib = (len >> 20).saturating_add(MIN_HEADROOM_MIB);
++    if let Some(avail) = mem_available_mib()
++        && avail < need_mib
++    {
++        eprintln!(
++            "reims-vgpu: ahb-region: skipping AHB BAR2 ({} MiB available < {} MiB needed), using memfd",
++            avail, need_mib
++        );
++        return None;
++    }
++    // SAFETY: looking up stable Android NDK symbols in libandroid already linked by the host.
++    let (alloc_sym, release_sym, get_nh_sym) = unsafe {
++        (
++            libc::dlsym(libc::RTLD_DEFAULT, c"AHardwareBuffer_allocate".as_ptr()),
++            libc::dlsym(libc::RTLD_DEFAULT, c"AHardwareBuffer_release".as_ptr()),
++            libc::dlsym(
++                libc::RTLD_DEFAULT,
++                c"AHardwareBuffer_getNativeHandle".as_ptr(),
++            ),
++        )
++    };
++    if alloc_sym.is_null() || release_sym.is_null() || get_nh_sym.is_null() {
++        eprintln!("reims-vgpu: ahb-region: AHardwareBuffer symbols missing, using memfd");
++        return None;
++    }
++    // SAFETY: function pointers match the NDK signatures declared above.
++    let (alloc, release, get_nh): (AllocFn, ReleaseFn, GetNhFn) = unsafe {
++        (
++            std::mem::transmute(alloc_sym),
++            std::mem::transmute(release_sym),
++            std::mem::transmute(get_nh_sym),
++        )
++    };
++    let desc = AHardwareBufferDesc {
++        width,
++        height: 1,
++        layers: 1,
++        format: AHARDWAREBUFFER_FORMAT_BLOB,
++        usage: AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
++            | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
++            | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER,
++        stride: 0,
++        rfu0: 0,
++        rfu1: 0,
++    };
++    let mut raw_buf: *mut libc::c_void = std::ptr::null_mut();
++    // SAFETY: valid descriptor and output pointer.
++    let rc = unsafe { alloc(&desc, &mut raw_buf) };
++    if rc != 0 || raw_buf.is_null() {
++        eprintln!(
++            "reims-vgpu: ahb-region: AHardwareBuffer_allocate({} MiB) failed rc={}, using memfd",
++            len >> 20,
++            rc
++        );
++        return None;
++    }
++    let ahb = AhbRegion {
++        ptr: raw_buf,
++        release,
++    };
++    // SAFETY: `ahb.ptr` is a live AHardwareBuffer.
++    let nh = unsafe { get_nh(ahb.ptr) };
++    if nh.is_null() || unsafe { (*nh).num_fds } <= 0 {
++        eprintln!("reims-vgpu: ahb-region: native handle has no fds, using memfd");
++        return None;
++    }
++    let num_fds = unsafe { (*nh).num_fds }.min(8);
++    let data_ptr = unsafe { (*nh).data.as_ptr() };
++    let mut dmabuf_fd: Option<OwnedFd> = None;
++    for i in 0..num_fds {
++        // SAFETY: `i < num_fds` within the native handle's fd array.
++        let fd = unsafe { std::ptr::read(data_ptr.add(i as usize)) };
++        if fd < 0 {
++            continue;
++        }
++        let mut st: libc::stat = unsafe { std::mem::zeroed() };
++        if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_size as u64) < len {
++            continue;
++        }
++        let path = format!("/proc/self/fd/{fd}\0");
++        let mut target = [0u8; 256];
++        let n = unsafe {
++            libc::readlink(
++                path.as_ptr().cast(),
++                target.as_mut_ptr().cast(),
++                target.len() - 1,
++            )
++        };
++        if n <= 0 {
++            continue;
++        }
++        let name = &target[..n as usize];
++        if !name.windows(6).any(|w| w == b"dmabuf") {
++            continue;
++        }
++        let dup_raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
++        if dup_raw >= 0 {
++            // SAFETY: fresh duplicated descriptor owned by us.
++            dmabuf_fd = Some(unsafe { OwnedFd::from_raw_fd(dup_raw) });
++            break;
++        }
++    }
++    let Some(dmabuf_fd) = dmabuf_fd else {
++        eprintln!("reims-vgpu: ahb-region: no /dmabuf fd >= {} MiB found, using memfd", len >> 20);
++        return None;
++    };
++    let total = len.checked_add(tail)?;
++    // SAFETY: reserving a contiguous virtual range; MAP_FIXED maps BAR2 and optional tail into it.
++    let reserved = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            total.to_usize(),
++            libc::PROT_NONE,
++            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
++            -1,
++            0,
++        )
++    };
++    if reserved == libc::MAP_FAILED {
++        eprintln!("reims-vgpu: ahb-region: reserve mmap({} MiB) failed, using memfd", total >> 20);
++        return None;
++    }
++    let first = reserved.addr().to_u64();
++    let bar2 = unsafe {
++        libc::mmap(
++            reserved,
++            len.to_usize(),
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED | libc::MAP_FIXED,
++            dmabuf_fd.as_raw_fd(),
++            0,
++        )
++    };
++    if bar2 != reserved {
++        eprintln!("reims-vgpu: ahb-region: dmabuf mmap({} MiB) failed, using memfd", len >> 20);
++        unsafe { libc::munmap(reserved, total.to_usize()) };
++        return None;
++    }
++    let tail_reg = if tail > 0 {
++        let Ok(tail_fd) = memfd(tail) else {
++            unsafe { libc::munmap(reserved, total.to_usize()) };
++            return None;
++        };
++        let tail_backing = Backing {
++            file: tail_fd,
++            offset: 0,
++        };
++        let tail_base = first + len;
++        let mapped = unsafe {
++            libc::mmap(
++                ptr(tail_base),
++                tail.to_usize(),
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE,
++                tail_backing.file.as_raw_fd(),
++                0,
++            )
++        };
++        if mapped != ptr(tail_base) {
++            unsafe { libc::munmap(reserved, total.to_usize()) };
++            return None;
++        }
++        Some(files::Registration::new(tail_base, tail, tail_backing))
++    } else {
++        None
++    };
++    if let Ok(mut list) = REGION_DMABUFS.lock() {
++        list.push(RegionDmaBuf {
++            base: first,
++            len,
++            fd: dmabuf_fd,
++        });
++    } else {
++        unsafe { libc::munmap(reserved, total.to_usize()) };
++        return None;
++    }
++    eprintln!(
++        "reims-vgpu: ahb-region: BAR2 {} MiB backed by AHardwareBuffer /dmabuf (tail {} MiB memfd)",
++        len >> 20,
++        tail >> 20
++    );
++    Some(RegionMemory {
++        first,
++        length: total,
++        registration: tail_reg,
++        ahb: Some(ahb),
++    })
++}
++
++#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
++fn try_alloc_ahb_region(_len: u64, _tail: u64) -> Option<RegionMemory> {
++    None
++}
++
+ #[derive(Debug)]
+ pub struct RegionMemory {
+     first: u64,
+     length: u64,
+     registration: Option<files::Registration>,
++    ahb: Option<AhbRegion>,
+ }
+ 
+ impl RegionMemory {
++    /// `len` bytes for BAR 2 plus `tail` bytes for BAR 5 scanouts: on ARM64 Android tries to back
++    /// BAR 2 with an `AHardwareBuffer` `/dmabuf` (zero-copy on ARM Mali without
++    /// `VK_EXT_external_memory_host`), keeping `tail` on a lazy memfd, and falls back to
++    /// [`RegionMemory::new`] everywhere else or if allocation fails.
++    pub fn new_with_tail(len: u64, tail: u64) -> Option<RegionMemory> {
++        let (_, len_aligned) = pages(HostAddr::NULL, len)?;
++        let tail_aligned = if tail == 0 {
++            0
++        } else {
++            pages(HostAddr::NULL, tail)?.1
++        };
++        if len_aligned == 0 {
++            return None;
++        }
++        if let Some(region) = try_alloc_ahb_region(len_aligned, tail_aligned) {
++            return Some(region);
++        }
++        RegionMemory::new(len_aligned.checked_add(tail_aligned)?)
++    }
++
+     /// `len` bytes of zeros, rounded up to whole pages; `None` for none, or where the kernel gives
+     /// no file ([`memfd`], counted as the host's memory running out) or no mapping of it.
+     pub fn new(len: u64) -> Option<RegionMemory> {
+@@ -590,6 +898,7 @@ impl RegionMemory {
+             first,
+             length,
+             registration: Some(files::Registration::new(first, length, backing)),
++            ahb: None,
+         })
+     }
+ 
+@@ -605,9 +914,15 @@ impl Drop for RegionMemory {
+     /// pages: a no-copy buffer's deallocator, which holds the region (the scanout's,
+     /// `reims-vgpu`'s `graphics::sink`), runs once the runtime has freed the buffer's import.
+     fn drop(&mut self) {
++        if self.ahb.is_some()
++            && let Ok(mut list) = REGION_DMABUFS.lock()
++        {
++            list.retain(|entry| entry.base != self.first);
++        }
+         drop(self.registration.take());
+         // SAFETY: the mapping `new` made, which nothing reaches after this.
+         unsafe { libc::munmap(ptr(self.first), self.length.to_usize()) };
++        drop(self.ahb.take());
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index ad547bbffb8c06646e460e5478056a0d125ae1f9..aa42c74192a690a940365b84f0f4aa4d2073e549 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1743,6 +1743,10 @@ fn no_copy(
+             }
+             // A read-only buffer with no pin kept lies over a copy of its own, which drops the
+             // GPU's writes ("Read-only memory").
++            #[cfg(any(target_os = "linux", target_os = "android"))]
++            if !o.read_only {
++                ensure_region_dmabuf(device, first, length);
++            }
+             let mapping = (!o.read_only).then(|| device.known_blocks().mapping(first, length));
+             match mapping.flatten() {
+                 Some((block, offset)) => (block, offset, Some(Arc::clone(slot)), true),
+@@ -1826,6 +1830,64 @@ fn range_of(
+     made.map_err(|error| rt_refused_nil(sel, &error))
+ }
+ 
++/// On ARM64 Android where BAR2 `RegionMemory` is backed by an `AHardwareBuffer` `/dmabuf`, import
++/// the whole BAR2 dma-buf once into `KnownBlocks` so every no-copy buffer in BAR2 hits the fast
++/// `KnownBlocks::mapping()` path with zero copies and proper `EscapedImport` coherence tracking.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn ensure_region_dmabuf(device: &RtObj<RtDevice>, first: HostPtr, length: u64) {
++    static FAILED: AtomicBool = AtomicBool::new(false);
++    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    if FAILED.load(Ordering::Relaxed) {
++        return;
++    }
++    let Some((reg_base, reg_len, reg_fd)) =
++        crate::os::region_dmabuf_of(first.addr().to_u64(), length)
++    else {
++        return;
++    };
++    if device.known_blocks().mapping(first, length).is_some() {
++        return;
++    }
++    let Ok(_guard) = INIT.lock() else {
++        return;
++    };
++    if FAILED.load(Ordering::Relaxed) || device.known_blocks().mapping(first, length).is_some() {
++        return;
++    }
++    let mapped = device.known_blocks().mapped.clone();
++    let id = Arc::new(OnceLock::new());
++    let release_mapped = mapped.clone();
++    let release_id = Arc::clone(&id);
++    let release: NoCopyDeallocator = Box::new(move || {
++        if let Some(bid) = release_id.get() {
++            release_mapped.0.lock().remove(bid);
++        }
++    });
++    match device.rt().import_dma_buf(reg_fd, reg_len, Some(release)) {
++        Ok((block, _)) => {
++            let _ = id.set(block.id);
++            mapped.0.lock().insert(block.id, reg_base);
++            if block.is_non_coherent_import() {
++                super::copied::note_import(&block);
++            }
++            let _ = device.known_blocks().know(block);
++            eprintln!(
++                "reims-vgpu: ahb-region: imported BAR2 ({} MiB) zero-copy via dma-buf",
++                reg_len >> 20
++            );
++        }
++        Err(err) => {
++            if !matches!(err, rt::Error::Quiesced) {
++                FAILED.store(true, Ordering::Relaxed);
++            }
++            eprintln!(
++                "reims-vgpu: ahb-region: dma-buf import refused ({}): falling back to copies",
++                err
++            );
++        }
++    }
++}
++
+ /// rt's import of the host's pages that hold the `length` bytes at `first`, for `sel` (the module's
+ /// docs, "Imports"), counted under the kind of the make running on the thread: the block, and the
+ /// bytes' offset in it. Where the GPU takes no pointer to the pages, on Linux, the import is of a
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index 90518dbb9296685040d4054998a27d0999f8ad92..e69a73d865eb9de2687e4b4449d60ed965afb39f 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -144,7 +144,7 @@ impl ApiPlatform for RtPlatform {
+         len: usize,
+         tail: usize,
+     ) -> Option<reims_vgpu_graphics::region::Region> {
+-        let memory = reims_vgpu_vulkan::os::RegionMemory::new(len.checked_add(tail)?.to_u64())?;
++        let memory = reims_vgpu_vulkan::os::RegionMemory::new_with_tail(len.to_u64(), tail.to_u64())?;
+         let base = memory.base();
+         // SAFETY: the memory's `len + tail` bytes from its page-aligned first byte are fresh zeros
+         // of a mapping of its own, read and write, which nothing else reaches and which it unmaps

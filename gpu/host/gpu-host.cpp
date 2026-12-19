@@ -415,7 +415,7 @@ class Host {
   void set_present_drawn_ms(int ms) { present_drawn_ms_ = ms; }
 
   void probe_ahb_dmabuf() {
-    if (getenv("IDROID_NO_AHB_PROBE")) return;
+    if (!getenv("IDROID_AHB_PROBE")) return;
     struct NativeHandle {
       int version;
       int numFds;
@@ -1379,7 +1379,7 @@ class Host {
       int fd = atoi(e->d_name);
       struct stat st;
       if (e->d_name[0] == '.' || fd == dirfd(dir) || fstat(fd, &st) != 0) continue;
-      if (S_ISREG(st.st_mode) && st.st_ino == inode && static_cast<uint64_t>(st.st_size) >= size_) {
+      if (st.st_ino == inode && static_cast<uint64_t>(st.st_size) >= size_) {
         // The same file, not one with its inode number on another filesystem: its first
         // bytes are the control ring's header as the region shows it after a store.
         found = fcntl(fd, F_DUPFD_CLOEXEC, 3);

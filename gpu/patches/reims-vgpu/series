@@ -55,3 +55,4 @@ graphics-show-a-present-once-its-writers-are-submitt.patch
 Texture-descriptor-checks-name-the-texture-type-only.patch
 copied-cache-clean-chunks-in-CPU-base-when-Shared-re.patch
 copied-print-Shared-CPU-read-probe-to-stderr.patch
+Android-back-BAR2-RegionMemory-with-AHardwareBuffer-.patch
