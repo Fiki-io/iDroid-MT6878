@@ -412,8 +412,112 @@ class Host {
   // Sets how long a present waits for its picture before the frame is left to the caller.
   void set_present_drawn_ms(int ms) { present_drawn_ms_ = ms; }
 
+  void probe_ahb_dmabuf() {
+    if (getenv("IDROID_NO_AHB_PROBE")) return;
+    struct NativeHandle {
+      int version;
+      int numFds;
+      int numInts;
+      int data[1];
+    };
+    using GetNativeHandleFn = const NativeHandle* (*)(const AHardwareBuffer*);
+    auto get_nh = reinterpret_cast<GetNativeHandleFn>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle"));
+    say("ahb-probe: AHardwareBuffer_getNativeHandle=%s", get_nh ? "present" : "missing");
+    const uint64_t base_usage =
+        AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    const uint64_t gpu_usage = base_usage | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+    auto try_alloc = [](uint64_t bytes, uint64_t usage, AHardwareBuffer** out) -> int {
+      AHardwareBuffer_Desc d = {};
+      d.width = static_cast<uint32_t>(bytes);
+      d.height = 1;
+      d.layers = 1;
+      d.format = AHARDWAREBUFFER_FORMAT_BLOB;
+      d.usage = usage;
+      return AHardwareBuffer_allocate(&d, out);
+    };
+    auto bench_read_ns = [](const uint8_t* p, size_t bytes) -> int64_t {
+      volatile uint64_t sink = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int pass = 0; pass < 4; ++pass) {
+        uint64_t acc = 0;
+        for (size_t i = 0; i < bytes; i += 64) {
+          uint64_t v = 0;
+          memcpy(&v, p + i, sizeof(v));
+          acc ^= v;
+        }
+        sink = sink ^ acc;
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      (void)sink;
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+    };
+    for (uint32_t mib : {4u, 16u, 64u, 128u, 256u, 512u}) {
+      const uint64_t bytes = static_cast<uint64_t>(mib) << 20;
+      AHardwareBuffer* buf = nullptr;
+      const int rc = try_alloc(bytes, gpu_usage, &buf);
+      if (rc != 0 || !buf) {
+        say("ahb-probe: BLOB %u MiB GPU_DATA_BUFFER failed (rc=%d)", mib, rc);
+        if (mib == 4u) {
+          const int rc2 = try_alloc(bytes, base_usage, &buf);
+          say("ahb-probe: BLOB 4 MiB CPU-only rc=%d", rc2);
+          if (rc2 != 0 || !buf) break;
+        } else {
+          break;
+        }
+      } else {
+        say("ahb-probe: BLOB %u MiB GPU_DATA_BUFFER ok", mib);
+      }
+      if (mib == 4u) {
+        const size_t probe_bytes = 256 * 1024;
+        std::vector<uint8_t> ram(probe_bytes, 0x5a);
+        const int64_t ram_ns = bench_read_ns(ram.data(), probe_bytes);
+        void* locked = nullptr;
+        const int lrc = AHardwareBuffer_lock(buf, base_usage, -1, nullptr, &locked);
+        if (lrc == 0 && locked) {
+          memset(locked, 0x3c, probe_bytes);
+          const int64_t lock_ns = bench_read_ns(static_cast<const uint8_t*>(locked), probe_bytes);
+          AHardwareBuffer_unlock(buf, nullptr);
+          say("ahb-probe: lock read: ahb=%lld us vs ram=%lld us (4x256 KiB)",
+              static_cast<long long>(lock_ns / 1000), static_cast<long long>(ram_ns / 1000));
+        } else {
+          say("ahb-probe: lock failed rc=%d", lrc);
+        }
+        if (get_nh) {
+          const NativeHandle* nh = get_nh(buf);
+          if (nh && nh->numFds > 0) {
+            const int fd = nh->data[0];
+            struct stat st = {};
+            const int src = fstat(fd, &st);
+            char target[256] = {};
+            char linkpath[64] = {};
+            snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fd);
+            const ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
+            if (n > 0) target[n] = '\0';
+            void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (mapped != MAP_FAILED) {
+              const int64_t map_ns = bench_read_ns(static_cast<const uint8_t*>(mapped), probe_bytes);
+              munmap(mapped, bytes);
+              say("ahb-probe: nh numFds=%d numInts=%d fd=%d fstat=%d size=%lld link=%s mmap_read=%lld us vs ram=%lld us",
+                  nh->numFds, nh->numInts, fd, src, static_cast<long long>(st.st_size),
+                  n > 0 ? target : "?", static_cast<long long>(map_ns / 1000),
+                  static_cast<long long>(ram_ns / 1000));
+            } else {
+              say("ahb-probe: nh numFds=%d fd=%d fstat=%d size=%lld link=%s mmap failed (%s)",
+                  nh->numFds, fd, src, static_cast<long long>(st.st_size),
+                  n > 0 ? target : "?", strerror(errno));
+            }
+          } else {
+            say("ahb-probe: nh=%s numFds=%d", nh ? "ok" : "null", nh ? nh->numFds : -1);
+          }
+        }
+      }
+      AHardwareBuffer_release(buf);
+    }
+  }
+
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
+    probe_ahb_dmabuf();
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
     if (surface_ram_bytes) {
