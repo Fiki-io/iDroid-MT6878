@@ -451,7 +451,7 @@ class Host {
       (void)sink;
       return std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
     };
-    for (uint32_t mib : {4u, 16u, 64u, 128u, 256u, 512u}) {
+    for (uint32_t mib : {4u, 16u, 64u, 128u, 256u, 512u, 1024u}) {
       const uint64_t bytes = static_cast<uint64_t>(mib) << 20;
       AHardwareBuffer* buf = nullptr;
       const int rc = try_alloc(bytes, gpu_usage, &buf);
@@ -485,26 +485,29 @@ class Host {
         if (get_nh) {
           const NativeHandle* nh = get_nh(buf);
           if (nh && nh->numFds > 0) {
-            const int fd = nh->data[0];
-            struct stat st = {};
-            const int src = fstat(fd, &st);
-            char target[256] = {};
-            char linkpath[64] = {};
-            snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fd);
-            const ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
-            if (n > 0) target[n] = '\0';
-            void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (mapped != MAP_FAILED) {
-              const int64_t map_ns = bench_read_ns(static_cast<const uint8_t*>(mapped), probe_bytes);
-              munmap(mapped, bytes);
-              say("ahb-probe: nh numFds=%d numInts=%d fd=%d fstat=%d size=%lld link=%s mmap_read=%lld us vs ram=%lld us",
-                  nh->numFds, nh->numInts, fd, src, static_cast<long long>(st.st_size),
-                  n > 0 ? target : "?", static_cast<long long>(map_ns / 1000),
-                  static_cast<long long>(ram_ns / 1000));
-            } else {
-              say("ahb-probe: nh numFds=%d fd=%d fstat=%d size=%lld link=%s mmap failed (%s)",
-                  nh->numFds, fd, src, static_cast<long long>(st.st_size),
-                  n > 0 ? target : "?", strerror(errno));
+            say("ahb-probe: nh numFds=%d numInts=%d", nh->numFds, nh->numInts);
+            for (int fi = 0; fi < nh->numFds && fi < 8; ++fi) {
+              const int fd = nh->data[fi];
+              struct stat st = {};
+              const int src = fstat(fd, &st);
+              char target[256] = {};
+              char linkpath[64] = {};
+              snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fd);
+              const ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
+              if (n > 0) target[n] = '\0';
+              void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+              if (mapped != MAP_FAILED) {
+                const int64_t map_ns = bench_read_ns(static_cast<const uint8_t*>(mapped), probe_bytes);
+                munmap(mapped, bytes);
+                say("ahb-probe: fd[%d]=%d fstat=%d size=%lld link=%s mmap_read=%lld us vs ram=%lld us",
+                    fi, fd, src, static_cast<long long>(st.st_size),
+                    n > 0 ? target : "?", static_cast<long long>(map_ns / 1000),
+                    static_cast<long long>(ram_ns / 1000));
+              } else {
+                say("ahb-probe: fd[%d]=%d fstat=%d size=%lld link=%s mmap failed (%s)",
+                    fi, fd, src, static_cast<long long>(st.st_size),
+                    n > 0 ? target : "?", strerror(errno));
+              }
             }
           } else {
             say("ahb-probe: nh=%s numFds=%d", nh ? "ok" : "null", nh ? nh->numFds : -1);
