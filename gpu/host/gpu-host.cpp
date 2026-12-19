@@ -62,6 +62,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <unwind.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
 
 #include <algorithm>
 #include <array>
@@ -451,8 +453,250 @@ class Host {
       (void)sink;
       return std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
     };
-    for (uint32_t mib : {4u, 16u, 64u, 128u, 256u, 512u, 1024u}) {
+    auto mem_avail_mib = []() -> long long {
+      FILE* f = fopen("/proc/meminfo", "re");
+      if (!f) return -1;
+      char line[256];
+      long long kb = -1;
+      while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+      }
+      fclose(f);
+      return kb >= 0 ? (kb / 1024) : -1;
+    };
+    auto vk_probe_dmabuf = [](int dmabuf_fd, uint64_t bytes) {
+      void* lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+      if (!lib) {
+        say("ahb-probe: vk dlopen(libvulkan.so) failed: %s", dlerror());
+        return;
+      }
+      auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr"));
+      if (!gipa) {
+        say("ahb-probe: vkGetInstanceProcAddr missing");
+        dlclose(lib);
+        return;
+      }
+      auto create_instance =
+          reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+      if (!create_instance) {
+        say("ahb-probe: vkCreateInstance missing");
+        dlclose(lib);
+        return;
+      }
+      VkApplicationInfo app = {};
+      app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+      app.pApplicationName = "idroid-ahb-probe";
+      app.apiVersion = VK_API_VERSION_1_2;
+      VkInstanceCreateInfo ici = {};
+      ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+      ici.pApplicationInfo = &app;
+      VkInstance inst = VK_NULL_HANDLE;
+      VkResult rc = create_instance(&ici, nullptr, &inst);
+      if (rc != VK_SUCCESS || !inst) {
+        say("ahb-probe: vkCreateInstance failed rc=%d", static_cast<int>(rc));
+        dlclose(lib);
+        return;
+      }
+      auto destroy_instance =
+          reinterpret_cast<PFN_vkDestroyInstance>(gipa(inst, "vkDestroyInstance"));
+      auto enum_phys =
+          reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(inst, "vkEnumeratePhysicalDevices"));
+      auto get_props =
+          reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(inst, "vkGetPhysicalDeviceProperties"));
+      auto get_mem_props = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+          gipa(inst, "vkGetPhysicalDeviceMemoryProperties"));
+      auto get_features2 =
+          reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst, "vkGetPhysicalDeviceFeatures2"));
+      auto create_device = reinterpret_cast<PFN_vkCreateDevice>(gipa(inst, "vkCreateDevice"));
+      auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(inst, "vkGetDeviceProcAddr"));
+      uint32_t gpu_count = 1;
+      VkPhysicalDevice phys = VK_NULL_HANDLE;
+      if (!enum_phys || enum_phys(inst, &gpu_count, &phys) != VK_SUCCESS || gpu_count == 0 || !phys) {
+        say("ahb-probe: no VkPhysicalDevice");
+        if (destroy_instance) destroy_instance(inst, nullptr);
+        dlclose(lib);
+        return;
+      }
+      VkPhysicalDeviceProperties props = {};
+      get_props(phys, &props);
+      VkPhysicalDeviceMemoryProperties mem_props = {};
+      get_mem_props(phys, &mem_props);
+      VkPhysicalDeviceBufferDeviceAddressFeatures bda_q = {};
+      bda_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+      VkPhysicalDeviceFeatures2 f2 = {};
+      f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+      f2.pNext = &bda_q;
+      if (get_features2) get_features2(phys, &f2);
+      const bool has_bda = bda_q.bufferDeviceAddress == VK_TRUE;
+      say("ahb-probe: vk device=%s api=%u.%u atom=%llu bda=%d", props.deviceName,
+          VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+          static_cast<unsigned long long>(props.limits.nonCoherentAtomSize), has_bda ? 1 : 0);
+      const char* exts[] = {
+          VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+          VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+      };
+      const float prio = 1.0f;
+      VkDeviceQueueCreateInfo qci = {};
+      qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+      qci.queueFamilyIndex = 0;
+      qci.queueCount = 1;
+      qci.pQueuePriorities = &prio;
+      VkPhysicalDeviceBufferDeviceAddressFeatures bda_en = {};
+      bda_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+      bda_en.bufferDeviceAddress = has_bda ? VK_TRUE : VK_FALSE;
+      VkDeviceCreateInfo dci = {};
+      dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+      dci.pNext = has_bda ? &bda_en : nullptr;
+      dci.queueCreateInfoCount = 1;
+      dci.pQueueCreateInfos = &qci;
+      dci.enabledExtensionCount = 2;
+      dci.ppEnabledExtensionNames = exts;
+      VkDevice dev = VK_NULL_HANDLE;
+      rc = create_device(phys, &dci, nullptr, &dev);
+      if (rc != VK_SUCCESS || !dev) {
+        say("ahb-probe: vkCreateDevice failed rc=%d", static_cast<int>(rc));
+        destroy_instance(inst, nullptr);
+        dlclose(lib);
+        return;
+      }
+      auto destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(gdpa(dev, "vkDestroyDevice"));
+      auto get_fd_props = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+          gdpa(dev, "vkGetMemoryFdPropertiesKHR"));
+      auto create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(gdpa(dev, "vkCreateBuffer"));
+      auto destroy_buffer = reinterpret_cast<PFN_vkDestroyBuffer>(gdpa(dev, "vkDestroyBuffer"));
+      auto get_buf_req =
+          reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(gdpa(dev, "vkGetBufferMemoryRequirements"));
+      auto alloc_mem = reinterpret_cast<PFN_vkAllocateMemory>(gdpa(dev, "vkAllocateMemory"));
+      auto free_mem = reinterpret_cast<PFN_vkFreeMemory>(gdpa(dev, "vkFreeMemory"));
+      auto bind_buf = reinterpret_cast<PFN_vkBindBufferMemory>(gdpa(dev, "vkBindBufferMemory"));
+      auto map_mem = reinterpret_cast<PFN_vkMapMemory>(gdpa(dev, "vkMapMemory"));
+      auto unmap_mem = reinterpret_cast<PFN_vkUnmapMemory>(gdpa(dev, "vkUnmapMemory"));
+      auto flush_mem =
+          reinterpret_cast<PFN_vkFlushMappedMemoryRanges>(gdpa(dev, "vkFlushMappedMemoryRanges"));
+      auto inv_mem = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(
+          gdpa(dev, "vkInvalidateMappedMemoryRanges"));
+      auto get_bda =
+          reinterpret_cast<PFN_vkGetBufferDeviceAddress>(gdpa(dev, "vkGetBufferDeviceAddress"));
+      VkMemoryFdPropertiesKHR fd_props = {};
+      fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+      rc = get_fd_props ? get_fd_props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                                       dmabuf_fd, &fd_props)
+                        : VK_ERROR_EXTENSION_NOT_PRESENT;
+      say("ahb-probe: vkGetMemoryFdPropertiesKHR(DMA_BUF) rc=%d offered=0x%x",
+          static_cast<int>(rc), fd_props.memoryTypeBits);
+      VkExternalMemoryBufferCreateInfo ext_buf = {};
+      ext_buf.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+      ext_buf.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+      VkBufferCreateInfo bci = {};
+      bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+      bci.pNext = &ext_buf;
+      bci.size = bytes;
+      bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                  (has_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
+      bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      VkBuffer buf = VK_NULL_HANDLE;
+      VkResult brc = create_buffer(dev, &bci, nullptr, &buf);
+      VkMemoryRequirements req = {};
+      if (brc == VK_SUCCESS && buf) {
+        get_buf_req(dev, buf, &req);
+        say("ahb-probe: vk dma-buf buffer listed=0x%x size=%llu align=%llu",
+            req.memoryTypeBits, static_cast<unsigned long long>(req.size),
+            static_cast<unsigned long long>(req.alignment));
+      } else {
+        say("ahb-probe: vkCreateBuffer(DMA_BUF) failed rc=%d", static_cast<int>(brc));
+      }
+      if (rc == VK_SUCCESS && brc == VK_SUCCESS && buf) {
+        void* host_map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf_fd, 0);
+        const uint32_t ok_mask = fd_props.memoryTypeBits & req.memoryTypeBits;
+        for (uint32_t mt : {1u, 0u}) {
+          if (mt >= mem_props.memoryTypeCount || (ok_mask & (1u << mt)) == 0) continue;
+          const int dup_fd = dup(dmabuf_fd);
+          if (dup_fd < 0) continue;
+          struct stat st0 = {};
+          const bool had_st0 = fstat(dup_fd, &st0) == 0;
+          VkImportMemoryFdInfoKHR imp = {};
+          imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+          imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+          imp.fd = dup_fd;
+          VkMemoryAllocateFlagsInfo afi = {};
+          afi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+          afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+          imp.pNext = has_bda ? &afi : nullptr;
+          VkMemoryAllocateInfo mai = {};
+          mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+          mai.pNext = &imp;
+          mai.allocationSize = bytes;
+          mai.memoryTypeIndex = mt;
+          VkDeviceMemory mem = VK_NULL_HANDLE;
+          VkResult arc = alloc_mem(dev, &mai, nullptr, &mem);
+          if (arc != VK_SUCCESS || !mem) {
+            struct stat st1 = {};
+            if (had_st0 && fstat(dup_fd, &st1) == 0 &&
+                st0.st_dev == st1.st_dev && st0.st_ino == st1.st_ino) {
+              close(dup_fd);
+            }
+            say("ahb-probe: vk import type=%u flags=0x%x alloc failed rc=%d",
+                mt, mem_props.memoryTypes[mt].propertyFlags, static_cast<int>(arc));
+            continue;
+          }
+          VkBuffer b2 = VK_NULL_HANDLE;
+          VkResult b2rc = create_buffer(dev, &bci, nullptr, &b2);
+          VkResult bind_rc = b2rc == VK_SUCCESS ? bind_buf(dev, b2, mem, 0) : b2rc;
+          uint64_t bda_addr = 0;
+          if (bind_rc == VK_SUCCESS && has_bda && get_bda) {
+            VkBufferDeviceAddressInfo bdai = {};
+            bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+            bdai.buffer = b2;
+            bda_addr = get_bda(dev, &bdai);
+          }
+          void* vk_ptr = nullptr;
+          VkResult map_rc = bind_rc == VK_SUCCESS ? map_mem(dev, mem, 0, bytes, 0, &vk_ptr) : bind_rc;
+          int h2v_before = -1, h2v_after = -1, v2h_before = -1, v2h_after = -1;
+          if (map_rc == VK_SUCCESS && vk_ptr && host_map != MAP_FAILED) {
+            const size_t check_len = 65536;
+            auto* hp = static_cast<volatile uint8_t*>(host_map);
+            auto* vp = static_cast<volatile uint8_t*>(vk_ptr);
+            VkMappedMemoryRange rng = {};
+            rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            rng.memory = mem;
+            rng.offset = 0;
+            rng.size = check_len;
+            // Host mmap write -> vkMapMemory read
+            for (size_t i = 0; i < check_len; i += 64) hp[i] = 0xAB;
+            h2v_before = 0;
+            for (size_t i = 0; i < check_len; i += 64) if (vp[i] == 0xAB) ++h2v_before;
+            inv_mem(dev, 1, &rng);
+            h2v_after = 0;
+            for (size_t i = 0; i < check_len; i += 64) if (vp[i] == 0xAB) ++h2v_after;
+            // vkMapMemory write -> host mmap read
+            for (size_t i = 0; i < check_len; i += 64) vp[i] = 0xCD;
+            v2h_before = 0;
+            for (size_t i = 0; i < check_len; i += 64) if (hp[i] == 0xCD) ++v2h_before;
+            flush_mem(dev, 1, &rng);
+            v2h_after = 0;
+            for (size_t i = 0; i < check_len; i += 64) if (hp[i] == 0xCD) ++v2h_after;
+            unmap_mem(dev, mem);
+          }
+          say("ahb-probe: vk import type=%u flags=0x%x alloc=0 bind=%d map=%d same_ptr=%d bda=0x%llx h2v=%d/%d->%d/1024 v2h=%d/%d->%d/1024",
+              mt, mem_props.memoryTypes[mt].propertyFlags, static_cast<int>(bind_rc),
+              static_cast<int>(map_rc), (vk_ptr && vk_ptr == host_map) ? 1 : 0,
+              static_cast<unsigned long long>(bda_addr),
+              h2v_before, 1024, h2v_after, v2h_before, 1024, v2h_after);
+          if (b2) destroy_buffer(dev, b2, nullptr);
+          free_mem(dev, mem, nullptr);
+        }
+        if (host_map != MAP_FAILED) munmap(host_map, bytes);
+      }
+      if (buf) destroy_buffer(dev, buf, nullptr);
+      destroy_device(dev, nullptr);
+      destroy_instance(inst, nullptr);
+      dlclose(lib);
+    };
+    for (uint32_t mib : {4u, 64u, 256u, 512u, 1024u}) {
       const uint64_t bytes = static_cast<uint64_t>(mib) << 20;
+      const long long avail_before = mem_avail_mib();
       AHardwareBuffer* buf = nullptr;
       const int rc = try_alloc(bytes, gpu_usage, &buf);
       if (rc != 0 || !buf) {
@@ -465,7 +709,9 @@ class Host {
           break;
         }
       } else {
-        say("ahb-probe: BLOB %u MiB GPU_DATA_BUFFER ok", mib);
+        const long long avail_after = mem_avail_mib();
+        say("ahb-probe: BLOB %u MiB GPU_DATA_BUFFER ok (avail %lld -> %lld MiB, delta %lld MiB)",
+            mib, avail_before, avail_after, avail_after - avail_before);
       }
       if (mib == 4u) {
         const size_t probe_bytes = 256 * 1024;
@@ -512,6 +758,7 @@ class Host {
                     fi, fd, static_cast<long long>(st.st_size), target,
                     static_cast<long long>(map_ns / 1000), static_cast<long long>(ram_ns / 1000),
                     sub_ok ? "ok" : strerror(errno));
+                vk_probe_dmabuf(fd, bytes);
               } else {
                 say("ahb-probe: fd[%d]=%d size=%lld link=%s mmap failed (%s)",
                     fi, fd, static_cast<long long>(st.st_size), target, strerror(errno));
