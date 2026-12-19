@@ -495,18 +495,26 @@ class Host {
               snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fd);
               const ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
               if (n > 0) target[n] = '\0';
+              if (src != 0 || st.st_size < static_cast<off_t>(bytes) ||
+                  strstr(target, "dmabuf") == nullptr) {
+                say("ahb-probe: fd[%d]=%d fstat=%d size=%lld link=%s (skip mmap)",
+                    fi, fd, src, static_cast<long long>(st.st_size), n > 0 ? target : "?");
+                continue;
+              }
               void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
               if (mapped != MAP_FAILED) {
                 const int64_t map_ns = bench_read_ns(static_cast<const uint8_t*>(mapped), probe_bytes);
                 munmap(mapped, bytes);
-                say("ahb-probe: fd[%d]=%d fstat=%d size=%lld link=%s mmap_read=%lld us vs ram=%lld us",
-                    fi, fd, src, static_cast<long long>(st.st_size),
-                    n > 0 ? target : "?", static_cast<long long>(map_ns / 1000),
-                    static_cast<long long>(ram_ns / 1000));
+                void* sub = mmap(nullptr, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 65536);
+                const bool sub_ok = sub != MAP_FAILED;
+                if (sub_ok) munmap(sub, 65536);
+                say("ahb-probe: fd[%d]=%d size=%lld link=%s mmap_read=%lld us vs ram=%lld us sub_mmap=%s",
+                    fi, fd, static_cast<long long>(st.st_size), target,
+                    static_cast<long long>(map_ns / 1000), static_cast<long long>(ram_ns / 1000),
+                    sub_ok ? "ok" : strerror(errno));
               } else {
-                say("ahb-probe: fd[%d]=%d fstat=%d size=%lld link=%s mmap failed (%s)",
-                    fi, fd, src, static_cast<long long>(st.st_size),
-                    n > 0 ? target : "?", strerror(errno));
+                say("ahb-probe: fd[%d]=%d size=%lld link=%s mmap failed (%s)",
+                    fi, fd, static_cast<long long>(st.st_size), target, strerror(errno));
               }
             }
           } else {
