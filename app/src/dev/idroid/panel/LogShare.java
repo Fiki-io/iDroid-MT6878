@@ -73,7 +73,10 @@ final class LogShare {
             String hint = lastLineOr(gpuTail, gpuHead, "the frame hint:");
             String blkHeap = lastLineOr(gpuTail, gpuHead, "peak-block: src=heap");
             String blkRead = lastLineOr(gpuTail, gpuHead, "peak-block: src=read");
-            String blkBuf = lastLineOr(gpuTail, gpuHead, "peak-block: src=buf");
+            String blkBufW = lastLineOr(gpuTail, gpuHead, "peak-block: src=bufw");
+            String blkBufR = lastLineOr(gpuTail, gpuHead, "peak-block: src=bufr");
+            String blkBuf = lastLineOr(gpuTail, gpuHead, "peak-block: src=buf ");
+            String surfRam = lastLineOr(gpuTail, gpuHead, "surf-ram:");
             String blk = lastLineOr(gpuTail, gpuHead, "16m-block:");
             String pass = lastLineOr(gpuTail, gpuHead, "passes over ");
             String flush = lastLineOr(gpuTail, gpuHead, "large-flush:");
@@ -91,9 +94,13 @@ final class LogShare {
             if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');
             if (blkHeap != null) out.append("BlkHeap: ").append(trimPrefix(blkHeap, "peak-block:")).append('\n');
             if (blkRead != null) out.append("BlkRead: ").append(trimPrefix(blkRead, "peak-block:")).append('\n');
-            if (blkBuf != null) out.append("BlkBuf: ").append(trimPrefix(blkBuf, "peak-block:")).append('\n');
-            if (blkHeap == null && blkRead == null && blkBuf == null && blk != null)
+            if (blkBufW != null) out.append("BlkBufW: ").append(trimPrefix(blkBufW, "peak-block:")).append('\n');
+            if (blkBufR != null) out.append("BlkBufR: ").append(trimPrefix(blkBufR, "peak-block:")).append('\n');
+            if (blkBufW == null && blkBufR == null && blkBuf != null)
+                out.append("BlkBuf: ").append(trimPrefix(blkBuf, "peak-block:")).append('\n');
+            if (blkHeap == null && blkRead == null && blkBufW == null && blkBufR == null && blkBuf == null && blk != null)
                 out.append("BAR2-block: ").append(trimPrefix(blk, "16m-block:")).append('\n');
+            if (surfRam != null) out.append("SurfRam: ").append(trimPrefix(surfRam, "surf-ram:")).append('\n');
             if (pass != null) out.append("Pass: ").append(trimPrefix(pass, "passes over ")).append('\n');
             if (peakFlush != null) out.append("PeakFlush: ").append(trimPrefix(peakFlush, "peak-flush:")).append('\n');
             else if (flush != null) out.append("FlushLog: ").append(trimPrefix(flush, "large-flush:")).append('\n');
@@ -111,7 +118,11 @@ final class LogShare {
                 long homeMoves = Math.max(0, metric(counts, "rt-home-moves"));
                 long barriers = Math.max(0, metric(counts, "rt-submit-barriers"));
                 long fills = Math.max(0, metric(counts, "rt-fills-cache-view"));
+                long fillKib = Math.max(0, metric(counts, "rt-fills-cache-view-kib"));
+                long fillNs = Math.max(0, metric(counts, "rt-fills-cache-view-cpu-ns"));
                 long dls = Math.max(0, metric(counts, "rt-downloads-cache-view"));
+                long dlKib = Math.max(0, metric(counts, "rt-downloads-cache-view-kib"));
+                long dlNs = Math.max(0, metric(counts, "rt-downloads-cache-view-cpu-ns"));
                 long surfRef = Math.max(0, metric(counts, "rt-shape-in-place-refused-no-import"));
                 long pipeNs = Math.max(0, metric(counts, "rt-pipeline-creation-ns"));
                 long makeNs = Math.max(0, metric(counts, "rt-render-content-make-ns"));
@@ -124,8 +135,8 @@ final class LogShare {
                         "TexCopy: %d (%.1fMB) | homeMoves=%d barriers=%d\n",
                         overN, mb(overB), homeMoves, barriers));
                 out.append(String.format(Locale.ROOT,
-                        "SurfCopy: fill=%d dl=%d refusedNoImport=%d\n",
-                        fills, dls, surfRef));
+                        "SurfCopy: fill=%d(%.1fMB,%.1fms) dl=%d(%.1fMB,%.1fms) refusedNoImport=%d\n",
+                        fills, fillKib / 1024.0, ms(fillNs), dls, dlKib / 1024.0, ms(dlNs), surfRef));
                 out.append(String.format(Locale.ROOT,
                         "Compile: pipe=%.2fs make=%.2fs trans=%.2fs\n",
                         pipeNs / 1e9, makeNs / 1e9, transNs / 1e9));

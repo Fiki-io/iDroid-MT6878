@@ -308,6 +308,18 @@ static uint64_t record_now_ns() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 
+static long long host_mem_avail_mib() {
+  FILE* f = fopen("/proc/meminfo", "re");
+  if (!f) return -1;
+  char line[256];
+  long long kb = -1;
+  while (fgets(line, sizeof(line), f)) {
+    if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+  }
+  fclose(f);
+  return kb >= 0 ? (kb / 1024) : -1;
+}
+
 constexpr uint64_t kProducer = offsetof(RgfxRingHeader, producer);
 constexpr uint64_t kConsumer = offsetof(RgfxRingHeader, consumer);
 constexpr uint64_t kConsumerIdle = offsetof(RgfxRingHeader, consumer_idle);
@@ -3502,6 +3514,24 @@ class Host {
     b.serial = ++surface_serials_;
     b.ram_offset = ram_offset;
     b.length = length;
+    {
+      const uint64_t end = ram_offset + length;
+      uint64_t live = 0;
+      for (const auto& entry : surfaces_) live += entry.second.length;
+      const bool high_grow = end > ram_high_water_ &&
+                             (ram_high_water_ == 0 || end - ram_high_water_ >= (16ull << 20));
+      const bool live_grow = live > ram_live_peak_ &&
+                             (ram_live_peak_ == 0 || live - ram_live_peak_ >= (16ull << 20));
+      if (end > ram_high_water_) ram_high_water_ = end;
+      if (live > ram_live_peak_) ram_live_peak_ = live;
+      if (high_grow || live_grow) {
+        say("surf-ram: high=%llu MiB live=%llu MiB peak_live=%llu MiB count=%zu avail=%lld MiB",
+            static_cast<unsigned long long>(ram_high_water_ >> 20),
+            static_cast<unsigned long long>(live >> 20),
+            static_cast<unsigned long long>(ram_live_peak_ >> 20),
+            surfaces_.size(), host_mem_avail_mib());
+      }
+    }
     // The part the holders map and the hold room zeroed (the header's generation and the hold
     // word with them), then the pages' one run.
     memset(const_cast<uint8_t*>(region_) + offset, 0, kSurfaceTaken);
@@ -4268,6 +4298,8 @@ class Host {
 
   int ram_fd_ = -1;        // the surface RAM's file
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
+  uint64_t ram_high_water_ = 0;
+  uint64_t ram_live_peak_ = 0;
   bool surfaces_in_place_ = false;
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device
   std::condition_variable surface_changed_;

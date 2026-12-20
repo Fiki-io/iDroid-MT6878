@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sun, 20 Dec 2026 13:11:45 +0700
+Subject: [PATCH] Runtime: log owner, offset, and write flag of >=8 MiB buffer
+ flushes
+
+Split the capped >=8 MiB peak-block buffer diagnostic into written
+(src=bufw) and read-only (src=bufr) hits and include own={pool|import},
+ann, blk_mib, and off_mib so the 16.00 MiB coherence flush storm can be
+attributed to its exact backing block and write state.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 29 ++++++++++++++++----
+ 1 file changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 4b9760de289545a7a1c91e61f15057c68cd8ac7c..eb1b1ad5cab3c6e2d1827545869751a3102134a7 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -335,14 +335,33 @@ impl Ranges {
+                 let r = buffer.shared_range(atom)?;
+                 if r.bytes() >= (8 << 20) {
+                     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+-                    static LOGGED_BUF: AtomicUsize = AtomicUsize::new(0);
+-                    static COUNT_BUF: AtomicU64 = AtomicU64::new(0);
+-                    let c = COUNT_BUF.fetch_add(1, Ordering::Relaxed) + 1;
++                    static LOGGED_W: AtomicUsize = AtomicUsize::new(0);
++                    static LOGGED_R: AtomicUsize = AtomicUsize::new(0);
++                    static COUNT_W: AtomicU64 = AtomicU64::new(0);
++                    static COUNT_R: AtomicU64 = AtomicU64::new(0);
++                    let is_w = written
++                        .iter()
++                        .any(|w| w.memory == r.memory && w.start < r.end && r.start < w.end);
++                    let (tag, c, logged) = if is_w {
++                        ("bufw", COUNT_W.fetch_add(1, Ordering::Relaxed) + 1, &LOGGED_W)
++                    } else {
++                        ("bufr", COUNT_R.fetch_add(1, Ordering::Relaxed) + 1, &LOGGED_R)
++                    };
+                     if (c == 1 || c == 50 || c == 500 || c == 2000)
+-                        && LOGGED_BUF.fetch_add(1, Ordering::Relaxed) < 8
++                        && logged.fetch_add(1, Ordering::Relaxed) < 6
+                     {
++                        let blk = buffer.held().0;
++                        let own = if blk.memory.own.is_some() {
++                            "import"
++                        } else {
++                            "pool"
++                        };
++                        let ann = blk.announced.load(Ordering::Relaxed);
++                        let off = buffer.object().offset();
+                         eprintln!(
+-                            "metal2vulkan: peak-block: src=buf n={c} len_mib={:.2} wu={writes_unbound} ru={reads_unbound}",
++                            "metal2vulkan: peak-block: src={tag} n={c} own={own} ann={ann} blk_mib={:.2} off_mib={:.2} len_mib={:.2} w={is_w} wu={writes_unbound} ru={reads_unbound}",
++                            blk.memory.len as f64 / 1048576.0,
++                            off as f64 / 1048576.0,
+                             r.bytes() as f64 / 1048576.0,
+                         );
+                     }
