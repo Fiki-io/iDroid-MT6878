@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sun, 20 Dec 2026 13:49:33 +0700
+Subject: [PATCH] Android: match IOSurface views to registered AHB dma-buf by
+ inode
+
+IOSurface views created via config.memory_files map at fresh virtual
+addresses distinct from idroid-surfaces's registered base VA, so the
+direct VA check in region_dmabuf_of missed them and fell back to CPU
+copies (6.6 GB / 2.36 s per 60s).
+
+Store (st_dev, st_ino) for each registered AHB dma-buf, resolve
+single-run view aliases via os::files::pieces, and return
+(block, offset_in_dmabuf) directly from ensure_region_dmabuf for both
+buffer::no_copy and heap::over_host_memory.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/os/linux/vm.rs   | 62 ++++++++++++++---
+ .../src/rt_platform/buffer.rs                 | 67 ++++++++++++-------
+ .../reims-vgpu-vulkan/src/rt_platform/heap.rs | 12 ++--
+ 3 files changed, 103 insertions(+), 38 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+index 50d95732cbac816d7d210a40da0bf5ab3abcda17..2f07f2e717cb4b8a3edab5499ec03d3ced6f648c 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+@@ -586,14 +586,26 @@ impl Drop for AhbRegion {
+ struct RegionDmaBuf {
+     base: u64,
+     len: u64,
++    dev: u64,
++    ino: u64,
+     fd: OwnedFd,
+ }
+ 
++fn fd_identity(fd: libc::c_int) -> (u64, u64) {
++    let mut st: libc::stat = unsafe { std::mem::zeroed() };
++    if unsafe { libc::fstat(fd, &mut st) } == 0 {
++        (st.st_dev as u64, st.st_ino as u64)
++    } else {
++        (0, 0)
++    }
++}
++
+ static REGION_DMABUFS: std::sync::Mutex<Vec<RegionDmaBuf>> = std::sync::Mutex::new(Vec::new());
+ 
+ /// Registers an externally-allocated `AHardwareBuffer` `/dmabuf` range (such as `idroid-surfaces`)
+-/// so `no_copy` buffers and heaps inside `[base, base + len)` reuse one zero-copy Vulkan dma-buf
+-/// import via [`region_dmabuf_of`]. Duplicates `fd`; returns `false` on invalid args or error.
++/// so `no_copy` buffers and heaps inside `[base, base + len)` (or view aliases mapped from the
++/// same file via `os::files`) reuse one zero-copy Vulkan dma-buf import via [`region_dmabuf_of`].
++/// Duplicates `fd`; returns `false` on invalid args or error.
+ pub fn register_dmabuf_range(base: u64, len: u64, fd: libc::c_int) -> bool {
+     if base == 0 || len == 0 || fd < 0 {
+         return false;
+@@ -606,6 +618,7 @@ pub fn register_dmabuf_range(base: u64, len: u64, fd: libc::c_int) -> bool {
+     if dup_raw < 0 {
+         return false;
+     }
++    let (dev, ino) = fd_identity(dup_raw);
+     let owned = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+     let Ok(mut list) = REGION_DMABUFS.lock() else {
+         return false;
+@@ -614,26 +627,54 @@ pub fn register_dmabuf_range(base: u64, len: u64, fd: libc::c_int) -> bool {
+     list.push(RegionDmaBuf {
+         base,
+         len,
++        dev,
++        ino,
+         fd: owned,
+     });
+     eprintln!(
+-        "reims-vgpu: ahb-region: registered external dma-buf {} MiB at {:#x}",
++        "reims-vgpu: ahb-region: registered external dma-buf {} MiB at {:#x} (ino={ino})",
+         len >> 20,
+         base
+     );
+     true
+ }
+ 
+-/// If `[addr, addr + len)` lies entirely within a live BAR2 `RegionMemory` backed by an
+-/// `AHardwareBuffer` dma-buf, returns `(region_base, region_dmabuf_len, dup_fd)`.
+-pub fn region_dmabuf_of(addr: u64, len: u64) -> Option<(u64, u64, OwnedFd)> {
++/// If `[addr, addr + len)` lies entirely within a registered `AHardwareBuffer` dma-buf (either
++/// directly at its registered VA or as a single contiguous view alias in `os::files` backed by the
++/// same `(dev, ino)`), returns `(region_base, region_dmabuf_len, dup_fd, offset_in_dmabuf)`.
++pub fn region_dmabuf_of(addr: u64, len: u64) -> Option<(u64, u64, OwnedFd, u64)> {
+     let end = addr.checked_add(len)?;
++    {
++        let list = REGION_DMABUFS.lock().ok()?;
++        for entry in list.iter() {
++            let reg_end = entry.base.checked_add(entry.len)?;
++            if addr >= entry.base && end <= reg_end {
++                let dup = entry.fd.try_clone().ok()?;
++                return Some((entry.base, entry.len, dup, addr - entry.base));
++            }
++        }
++    }
++    // Check single-run view aliases (e.g. IOSurface views mapped from `idroid-surfaces` via
++    // `config.memory_files` and `os::files`).
++    let pieces = files::pieces(addr, len)?;
++    if pieces.len() != 1 {
++        return None;
++    }
++    let piece = &pieces[0];
++    if piece.length < len {
++        return None;
++    }
++    let (p_dev, p_ino) = fd_identity(piece.backing.file.as_raw_fd());
++    if p_ino == 0 {
++        return None;
++    }
++    let off = piece.backing.offset;
++    let off_end = off.checked_add(len)?;
+     let list = REGION_DMABUFS.lock().ok()?;
+     for entry in list.iter() {
+-        let reg_end = entry.base.checked_add(entry.len)?;
+-        if addr >= entry.base && end <= reg_end {
++        if entry.ino == p_ino && entry.dev == p_dev && off_end <= entry.len {
+             let dup = entry.fd.try_clone().ok()?;
+-            return Some((entry.base, entry.len, dup));
++            return Some((entry.base, entry.len, dup, off));
+         }
+     }
+     None
+@@ -856,9 +897,12 @@ fn try_alloc_ahb_region(len: u64, tail: u64) -> Option<RegionMemory> {
+         None
+     };
+     if let Ok(mut list) = REGION_DMABUFS.lock() {
++        let (dev, ino) = fd_identity(dmabuf_fd.as_raw_fd());
+         list.push(RegionDmaBuf {
+             base: first,
+             len,
++            dev,
++            ino,
+             fd: dmabuf_fd,
+         });
+     } else {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index fe1cfe0b98c1f135df296fd6e13b03a1d414d80e..71c7a482bf9a6ea5d5c392df2069ca27316c71ac 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1776,11 +1776,13 @@ fn no_copy(
+             }
+             // A read-only buffer with no pin kept lies over a copy of its own, which drops the
+             // GPU's writes ("Read-only memory").
+-            #[cfg(any(target_os = "linux", target_os = "android"))]
+-            if !o.read_only {
+-                ensure_region_dmabuf(device, first, length);
+-            }
+-            let mapping = (!o.read_only).then(|| device.known_blocks().mapping(first, length));
++            let mapping = (!o.read_only).then(|| {
++                #[cfg(any(target_os = "linux", target_os = "android"))]
++                if let Some(hit) = ensure_region_dmabuf(device, first, length) {
++                    return Some(hit);
++                }
++                device.known_blocks().mapping(first, length)
++            });
+             match mapping.flatten() {
+                 Some((block, offset)) => (block, offset, Some(Arc::clone(slot)), true),
+                 None => {
+@@ -1868,36 +1870,50 @@ fn range_of(
+ }
+ 
+ /// On ARM64 Android where BAR2 `RegionMemory` or `idroid-surfaces` is backed by an
+-/// `AHardwareBuffer` `/dmabuf`, import that dma-buf range once into `KnownBlocks` so every
+-/// no-copy buffer and heap in it hits `KnownBlocks::mapping()` with zero copies and proper
+-/// `EscapedImport` coherence tracking.
++/// `AHardwareBuffer` `/dmabuf`, import that dma-buf range once into `KnownBlocks` and return
++/// `Some((block, offset_in_dmabuf))` for both direct VAs and single-run `os::files` view aliases.
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+-pub(super) fn ensure_region_dmabuf(device: &RtObj<RtDevice>, first: HostPtr, length: u64) {
++pub(super) fn ensure_region_dmabuf(
++    device: &RtObj<RtDevice>,
++    first: HostPtr,
++    length: u64,
++) -> Option<(rt::Block, u64)> {
+     static FAILED_BASES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+     static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+-    let Some((reg_base, reg_len, reg_fd)) =
+-        crate::os::region_dmabuf_of(first.addr().to_u64(), length)
+-    else {
+-        return;
+-    };
++    static ALIAS_LOGGED: AtomicBool = AtomicBool::new(false);
++    let first_addr = first.addr().to_u64();
++    let (reg_base, reg_len, reg_fd, off) = crate::os::region_dmabuf_of(first_addr, length)?;
++    let reg_ptr = HostPtr::from_addr(reg_base.to_usize());
+     if let Ok(failed) = FAILED_BASES.lock()
+         && failed.contains(&reg_base)
+     {
+-        return;
+-    }
+-    if device.known_blocks().mapping(first, length).is_some() {
+-        return;
++        return None;
+     }
+-    let Ok(_guard) = INIT.lock() else {
+-        return;
++    let note_alias = || {
++        if first_addr != reg_base.wrapping_add(off)
++            && !ALIAS_LOGGED.swap(true, Ordering::Relaxed)
++        {
++            eprintln!(
++                "reims-vgpu: ahb-region: alias hit for IOSurface view ({} MiB at off {:#x}, dmabuf {} MiB)",
++                length >> 20,
++                off,
++                reg_len >> 20
++            );
++        }
+     };
++    if let Some((block, _)) = device.known_blocks().mapping(reg_ptr, 1) {
++        note_alias();
++        return Some((block, off));
++    }
++    let _guard = INIT.lock().ok()?;
+     if let Ok(failed) = FAILED_BASES.lock()
+         && failed.contains(&reg_base)
+     {
+-        return;
++        return None;
+     }
+-    if device.known_blocks().mapping(first, length).is_some() {
+-        return;
++    if let Some((block, _)) = device.known_blocks().mapping(reg_ptr, 1) {
++        note_alias();
++        return Some((block, off));
+     }
+     let mapped = device.known_blocks().mapped.clone();
+     let id = Arc::new(OnceLock::new());
+@@ -1915,12 +1931,14 @@ pub(super) fn ensure_region_dmabuf(device: &RtObj<RtDevice>, first: HostPtr, len
+             if block.is_non_coherent_import() {
+                 super::copied::note_import(&block);
+             }
+-            let _ = device.known_blocks().know(block);
++            let _ = device.known_blocks().know(block.clone());
+             eprintln!(
+                 "reims-vgpu: ahb-region: imported range ({} MiB) at {:#x} zero-copy via dma-buf",
+                 reg_len >> 20,
+                 reg_base
+             );
++            note_alias();
++            Some((block, off))
+         }
+         Err(err) => {
+             if !matches!(err, rt::Error::Quiesced)
+@@ -1935,6 +1953,7 @@ pub(super) fn ensure_region_dmabuf(device: &RtObj<RtDevice>, first: HostPtr, len
+                 reg_base,
+                 err
+             );
++            None
+         }
+     }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+index 742e492c60e1979a9307e25954ac3a79ed0b3e55..22bfcca12192dcee1f61d071e60566e208bb4e61 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
+@@ -355,11 +355,13 @@ pub fn over_host_memory(
+     let (block, offset, block_address, deallocator) = match known {
+         Some(((block, offset), pin)) => (block, offset, pin - offset, deallocator),
+         None => {
+-            #[cfg(any(target_os = "linux", target_os = "android"))]
+-            if !read_only {
+-                buffer::ensure_region_dmabuf(device, first, size);
+-            }
+-            let mapping = (!read_only).then(|| device.known_blocks().mapping(first, size));
++            let mapping = (!read_only).then(|| {
++                #[cfg(any(target_os = "linux", target_os = "android"))]
++                if let Some(hit) = buffer::ensure_region_dmabuf(device, first, size) {
++                    return Some(hit);
++                }
++                device.known_blocks().mapping(first, size)
++            });
+             if let Some((block, offset)) = mapping.flatten() {
+                 let address = address_of(&block, SEL).ok_or(NilCause::Other)?;
+                 (block, offset, address, deallocator)

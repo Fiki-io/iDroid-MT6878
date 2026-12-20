@@ -918,7 +918,11 @@ class Host {
       rvg_android_set_native_window(display->window());
       config.window = &window;
     }
-    if (ram_size_) config.memory_map = &ram_map;
+    RvgMemoryRangeFile ram_file = {ram_fd_, 0, 0};
+    if (ram_size_) {
+      config.memory_map = &ram_map;
+      if (ram_fd_ >= 0) config.memory_files = &ram_file;
+    }
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     if (status != RVG_OK || !device_) {
       say("no graphics device (status %u)", status);
