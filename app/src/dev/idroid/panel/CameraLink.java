@@ -90,12 +90,15 @@ final class CameraLink implements Closeable {
         @Override public void onCameraAccessPrioritiesChanged() { recover(); }
     };
     private CameraDevice camera;
+    private CameraCharacteristics cameraInfo;
     private ImageReader reader;
     private ImageReader stillReader;
     private CameraCaptureSession session;
     private Integer cameraRotation;
     /** CONTROL_ZOOM_RATIO for every request of the open camera, or null for none. */
     private Float zoomRatio;
+    /** Last opened camera configuration summary for summary.txt diagnostics. */
+    static volatile String lastConfig = "";
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
     private int copyRotation;
@@ -242,6 +245,7 @@ final class CameraLink implements Closeable {
                             return;
                         }
                         camera = device;
+                        cameraInfo = info;
                         cameraRotation = rotation;
                         zoomRatio = zoom;
                         copyRotation = softwareRotation;
@@ -319,6 +323,10 @@ final class CameraLink implements Closeable {
         // opening Camera. Reuse the preview stream for stills on 8 GB phones, falling
         // back to the smallest valid YUV size if no preview size fits the display.
         if (constrainedMemory(context)) {
+            // Pair preview with a modest 5 MP still stream (~7.4 MB/frame) instead of 12 MP burst
+            // so 8 GB MT6878 phones get sharp stills without triggering LMK spikes.
+            Size mid = selectSize(sizes, 2560, 1920);
+            if (mid != null) return mid;
             Size preview = previewSize(context, sizes);
             if (preview != null) return preview;
             return selectSmallestSize(sizes, 4096, 3072);
@@ -476,12 +484,55 @@ final class CameraLink implements Closeable {
         return CaptureRequest.SCALER_ROTATE_AND_CROP_NONE;
     }
 
+    private static boolean containsMode(int[] modes, int want) {
+        if (modes == null) return false;
+        for (int mode : modes) if (mode == want) return true;
+        return false;
+    }
+
+    private static int pickMode(int[] modes, int... preferred) {
+        for (int want : preferred) if (containsMode(modes, want)) return want;
+        return -1;
+    }
+
     private CaptureRequest request(int template, Surface target) throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
+        boolean still = template == CameraDevice.TEMPLATE_STILL_CAPTURE;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cameraRotation != null)
             builder.set(CaptureRequest.SCALER_ROTATE_AND_CROP, cameraRotation);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && zoomRatio != null)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
+        CameraCharacteristics info = cameraInfo;
+        if (info != null) {
+            int af = pickMode(info.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES),
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                    CaptureRequest.CONTROL_AF_MODE_AUTO);
+            if (af >= 0) builder.set(CaptureRequest.CONTROL_AF_MODE, af);
+            int ae = pickMode(info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES),
+                    CaptureRequest.CONTROL_AE_MODE_ON);
+            if (ae >= 0) builder.set(CaptureRequest.CONTROL_AE_MODE, ae);
+            int awb = pickMode(info.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES),
+                    CaptureRequest.CONTROL_AWB_MODE_AUTO);
+            if (awb >= 0) builder.set(CaptureRequest.CONTROL_AWB_MODE, awb);
+            int edge = still
+                    ? pickMode(info.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),
+                            CaptureRequest.EDGE_MODE_HIGH_QUALITY, CaptureRequest.EDGE_MODE_FAST)
+                    : pickMode(info.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),
+                            CaptureRequest.EDGE_MODE_FAST, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+            if (edge >= 0) builder.set(CaptureRequest.EDGE_MODE, edge);
+            int nr = still
+                    ? pickMode(info.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+                            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY,
+                            CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                    : pickMode(info.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+                            CaptureRequest.NOISE_REDUCTION_MODE_FAST,
+                            CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+            if (nr >= 0) builder.set(CaptureRequest.NOISE_REDUCTION_MODE, nr);
+            int ois = pickMode(info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION),
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+            if (ois >= 0) builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, ois);
+        }
         builder.addTarget(target);
         return builder.build();
     }
@@ -530,9 +581,20 @@ final class CameraLink implements Closeable {
                         client.sentPreview = new Size(reader.getWidth(), reader.getHeight());
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                     }
-                    Log.i("iDroidCamera", "Camera2 " + camera.getId() + " preview " + reader.getWidth() + "x" +
-                          reader.getHeight() + " still " + still.getWidth() + "x" + still.getHeight() + " copy rotation " + copyRotation
-                          + (zoomRatio == null ? "" : " zoom " + zoomRatio));
+                    Integer afMode = preview.get(CaptureRequest.CONTROL_AF_MODE);
+                    Integer edgeMode = preview.get(CaptureRequest.EDGE_MODE);
+                    Integer oisMode = preview.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE);
+                    Float minFocus = cameraInfo != null
+                            ? cameraInfo.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) : null;
+                    lastConfig = "id=" + camera.getId()
+                            + (client.front ? "(front)" : client.wide ? "(wide)" : "(back)")
+                            + " preview=" + reader.getWidth() + "x" + reader.getHeight()
+                            + " still=" + still.getWidth() + "x" + still.getHeight()
+                            + " af=" + afMode + " minF=" + minFocus
+                            + " edge=" + edgeMode + " ois=" + oisMode
+                            + " rot=" + copyRotation
+                            + (zoomRatio == null ? "" : " zoom=" + zoomRatio);
+                    Log.i("iDroidCamera", "Camera2 " + lastConfig);
                     configured.setRepeatingRequest(preview, null, handler);
                 } catch (CameraAccessException | IllegalStateException e) { lose(); }
                 catch (IOException e) { disconnect(client.socket); }
@@ -662,6 +724,7 @@ final class CameraLink implements Closeable {
         activeClient = null;
         if (session != null) { session.close(); session = null; }
         if (camera != null) { camera.close(); camera = null; }
+        cameraInfo = null;
         if (reader != null) { reader.close(); reader = null; }
         if (stillReader != null) { stillReader.close(); stillReader = null; }
     }

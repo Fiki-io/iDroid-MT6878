@@ -205,6 +205,10 @@ final class LogShare {
             if (jet != null) out.append(" | ").append(trimPrefix(jet, "jetsam:"));
             out.append('\n');
         }
+        String cam = CameraLink.lastConfig;
+        if (cam != null && !cam.isEmpty()) {
+            out.append("Camera: ").append(cam).append('\n');
+        }
         return out.toString();
     }
 
