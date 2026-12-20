@@ -23,6 +23,8 @@
 #include "plain_forms.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::isa_compat {
 namespace {
 
@@ -32,12 +34,115 @@ bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
 std::array<uint64_t, 2> g_generic_key;
 std::atomic<uint64_t> g_trap_total{0}, g_trap_jscvt{0}, g_trap_pacga{0}, g_trap_paca{0}, g_trap_sha3{0};
+std::atomic<uint64_t> g_jm_total{0}, g_jm_keep{0}, g_jm_noncache{0}, g_jm_full{0}, g_jm_wfail{0}, g_jm_other{0};
+std::atomic<uint64_t> g_paca_miss_total{0};
+std::atomic_flag g_paca_miss_lock = ATOMIC_FLAG_INIT;
+struct PacaSite {
+  uint64_t pc;
+  uint32_t insn;
+  uint32_t ranges_n;
+  const char* why;
+  uint64_t hits;
+};
+constexpr size_t kMaxPacaSites = 6;
+PacaSite g_paca_sites[kMaxPacaSites];
+uint32_t g_paca_uniq = 0;
+uint64_t g_paca_ovf = 0;
+
+const char* exe_base() {
+  const char* s = strrchr(g_exe_path, '/');
+  return s ? s + 1 : (g_exe_path[0] ? g_exe_path : "?");
+}
+
+void record_paca_miss(uint64_t pc, uint32_t insn, const char* why, int ranges_n) {
+  const uint64_t n = g_paca_miss_total.fetch_add(1, std::memory_order_relaxed) + 1;
+  uint64_t top1_pc = pc, top2_pc = 0;
+  uint32_t top1_insn = insn, top2_insn = 0;
+  uint64_t top1_hits = 0, top2_hits = 0;
+  const char* top1_why = why;
+  const char* top2_why = "-";
+  uint32_t uniq = 0;
+  uint64_t ovf = 0;
+  bool should_log = (n == 1 || n == 100 || n == 1000 || n == 10000 || (n % 250000) == 0);
+  if (!g_paca_miss_lock.test_and_set(std::memory_order_acquire)) {
+    bool found = false;
+    for (uint32_t i = 0; i < g_paca_uniq; ++i) {
+      if (g_paca_sites[i].pc == pc) {
+        g_paca_sites[i].hits++;
+        g_paca_sites[i].why = why;
+        g_paca_sites[i].ranges_n = static_cast<uint32_t>(ranges_n);
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      if (g_paca_uniq < kMaxPacaSites) {
+        g_paca_sites[g_paca_uniq++] = {pc, insn, static_cast<uint32_t>(ranges_n), why, 1};
+      } else {
+        ++g_paca_ovf;
+      }
+    }
+    if (should_log) {
+      uniq = g_paca_uniq;
+      ovf = g_paca_ovf;
+      int i1 = -1, i2 = -1;
+      for (uint32_t i = 0; i < g_paca_uniq; ++i) {
+        if (i1 < 0 || g_paca_sites[i].hits > g_paca_sites[i1].hits) {
+          i2 = i1;
+          i1 = static_cast<int>(i);
+        } else if (i2 < 0 || g_paca_sites[i].hits > g_paca_sites[i2].hits) {
+          i2 = static_cast<int>(i);
+        }
+      }
+      if (i1 >= 0) {
+        top1_pc = g_paca_sites[i1].pc;
+        top1_insn = g_paca_sites[i1].insn;
+        top1_why = g_paca_sites[i1].why;
+        top1_hits = g_paca_sites[i1].hits;
+      }
+      if (i2 >= 0) {
+        top2_pc = g_paca_sites[i2].pc;
+        top2_insn = g_paca_sites[i2].insn;
+        top2_why = g_paca_sites[i2].why;
+        top2_hits = g_paca_sites[i2].hits;
+      }
+    }
+    g_paca_miss_lock.clear(std::memory_order_release);
+  }
+  if (should_log) {
+    logf("ikernel: paca-miss: exe=%s n=%llu why=%s pc=%#llx insn=%#x r=%d uniq=%u ovf=%llu top=[%#llx/%#x:%s:%llu,%#llx/%#x:%s:%llu]",
+         exe_base(), (unsigned long long)n, why, (unsigned long long)pc, insn, ranges_n,
+         uniq, (unsigned long long)ovf,
+         (unsigned long long)top1_pc, top1_insn, top1_why, (unsigned long long)top1_hits,
+         (unsigned long long)top2_pc, top2_insn, top2_why, (unsigned long long)top2_hits);
+  }
+}
+
+void record_jscvt_miss(uint64_t pc, uint32_t insn, const char* why) {
+  if (!why || strcmp(why, "ok") == 0) return;
+  if (strcmp(why, "keep") == 0) g_jm_keep.fetch_add(1, std::memory_order_relaxed);
+  else if (strcmp(why, "non_cache") == 0) g_jm_noncache.fetch_add(1, std::memory_order_relaxed);
+  else if (strcmp(why, "full") == 0 || strcmp(why, "range") == 0) g_jm_full.fetch_add(1, std::memory_order_relaxed);
+  else if (strcmp(why, "wfail") == 0) g_jm_wfail.fetch_add(1, std::memory_order_relaxed);
+  else g_jm_other.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t n = g_jm_total.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1 || n == 100 || n == 1000 || n == 10000 || (n % 50000) == 0) {
+    logf("ikernel: jscvt-miss: exe=%s n=%llu why=%s pc=%#llx insn=%#x keep=%llu non_cache=%llu full=%llu wfail=%llu other=%llu",
+         exe_base(), (unsigned long long)n, why, (unsigned long long)pc, insn,
+         (unsigned long long)g_jm_keep.load(std::memory_order_relaxed),
+         (unsigned long long)g_jm_noncache.load(std::memory_order_relaxed),
+         (unsigned long long)g_jm_full.load(std::memory_order_relaxed),
+         (unsigned long long)g_jm_wfail.load(std::memory_order_relaxed),
+         (unsigned long long)g_jm_other.load(std::memory_order_relaxed));
+  }
+}
 
 void count_trap(std::atomic<uint64_t>& kind) {
   kind.fetch_add(1, std::memory_order_relaxed);
   const uint64_t n = g_trap_total.fetch_add(1, std::memory_order_relaxed) + 1;
   if (n == 1000 || n == 10000 || (n % 50000) == 0) {
-    logf("ikernel: isa-traps: total=%llu jscvt=%llu pacga=%llu paca=%llu sha3=%llu",
+    logf("ikernel: isa-traps: exe=%s total=%llu jscvt=%llu pacga=%llu paca=%llu sha3=%llu",
+         exe_base(),
          (unsigned long long)n,
          (unsigned long long)g_trap_jscvt.load(std::memory_order_relaxed),
          (unsigned long long)g_trap_pacga.load(std::memory_order_relaxed),
@@ -133,15 +238,28 @@ plain_forms::Lacks lacks() {
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
-bool rewrite_page(uint64_t pc) {
+bool rewrite_page(uint64_t pc, const char** miss_why = nullptr, int* ranges_n = nullptr) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct) {
+    if (miss_why) *miss_why = "no_lack";
+    return false;
+  }
   Hold hold(g_ranges_lock);
-  if (!g_ranges.contains(pc)) return false;
+  if (ranges_n) *ranges_n = g_ranges.count;
+  if (!g_ranges.contains(pc)) {
+    if (miss_why) {
+      if (loader::in_pacga_keep(pc)) *miss_why = "keep";
+      else if (loader::in_shared_cache_exec(pc)) *miss_why = "cache";
+      else *miss_why = "untracked";
+    }
+    return false;
+  }
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
   // Runs of sections are written each for itself: what lies between them may not even be mapped.
   bool done = false;
+  bool covered_changed = false;
+  bool covered_wfail = false;
   for (int i = 0; i < g_ranges.count; ++i) {
     const auto& r = g_ranges.ranges[i];
     const uint64_t lo = r.lo > page ? r.lo : page;
@@ -153,8 +271,17 @@ bool rewrite_page(uint64_t pc) {
     for (size_t k = 0; k < count; ++k)
       if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
     if (!changed) continue;
-    if (!vm::write_code(lo, words, count * 4)) continue;
+    if (pc >= lo && pc < hi) covered_changed = true;
+    if (!vm::write_code(lo, words, count * 4)) {
+      if (pc >= lo && pc < hi) covered_wfail = true;
+      continue;
+    }
     if (pc >= lo && pc < hi) done = true;
+  }
+  if (!done && miss_why) {
+    if (covered_wfail) *miss_why = "wfail";
+    else if (!covered_changed) *miss_why = "no_change";
+    else *miss_why = "race";
   }
   return done;
 }
@@ -348,7 +475,10 @@ void forget(uint64_t addr, uint64_t len) {
   g_ranges.forget(addr, addr + len);
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+void reset_after_fork() {
+  new (&g_ranges_lock) Lock();
+  g_paca_miss_lock.clear(std::memory_order_release);
+}  // (the lock may be another thread's, not here)
 
 void forget_all() {
   reset_after_fork();
@@ -384,12 +514,15 @@ bool emulate(ucontext_t* uc) {
   // Another thread may have rewritten a shared-cache PACGA, SoftPacga UDF, or FJCVTZS to its stub after this thread trapped.
   if ((pacga_stubs() || jscvt_stubs()) && loader::is_pacga_branch(m.pc, insn)) return true;
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
-  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  const char* paca_why = nullptr;
+  int ranges_n = 0;
+  const bool has_plain = plain_forms::plain_form(insn, lacks()) != 0;
+  if (has_plain && rewrite_page(m.pc, &paca_why, &ranges_n)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
     const uint64_t site = m.pc;
     if (!jscvt(m, insn)) return false;
     count_trap(g_trap_jscvt);
-    if (jscvt_stubs()) loader::patch_jscvt(site, insn);
+    if (jscvt_stubs()) record_jscvt_miss(site, insn, loader::patch_jscvt(site, insn));
     return true;
   }
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u) {
@@ -412,6 +545,14 @@ bool emulate(ucontext_t* uc) {
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) {
     count_trap(g_trap_paca);
+    if (!has_plain) {
+      paca_why = loader::in_pacga_keep(m.pc) ? "keep_np"
+               : loader::in_shared_cache_exec(m.pc) ? "cache_np"
+               : "no_plain";
+    } else if (!paca_why) {
+      paca_why = "unknown";
+    }
+    record_paca_miss(m.pc, insn, paca_why, ranges_n);
     return true;
   }
   return rewritten_meanwhile(m.pc);

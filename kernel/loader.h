@@ -41,7 +41,12 @@ void reset_and_map_shared_cache(const char* guest_dir);
 // stub region is in reach, the site is not the cache's code, or another thread is patching.
 void patch_pacga(uint64_t site, uint32_t insn);
 // Same inline-stub rewriting for FJCVTZS Wd, Dn on Armv8.2 cores without FEAT_JSCVT.
-void patch_jscvt(uint64_t site, uint32_t insn);
+// Returns "ok" when patched, or a short reason string explaining why it was skipped.
+const char* patch_jscvt(uint64_t site, uint32_t insn);
+// True when `pc` lies inside one of the dyld shared cache's executable mappings.
+bool in_shared_cache_exec(uint64_t pc);
+// True when `pc` lies inside a self-checking image range (e.g. libcorecrypto.dylib).
+bool in_pacga_keep(uint64_t pc);
 // True when `insn` at `site` in the shared cache's code is a `B` into a published PACGA
 // or FJCVTZS stub (another thread rewrote the site after this thread trapped on it).
 bool is_pacga_branch(uint64_t site, uint32_t insn);

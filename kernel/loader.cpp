@@ -936,32 +936,49 @@ void patch_pacga(uint64_t site, uint32_t insn) {
   }
 }
 
-void patch_jscvt(uint64_t site, uint32_t insn) {
-  if (!g_npacga_regions || !pacga::is_jscvt(insn) || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return;
-  if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return;
+bool in_shared_cache_exec(uint64_t pc) {
+  for (int i = 0; i < g_nexec_maps; ++i) {
+    if (pc >= g_exec_maps[i].lo && pc < g_exec_maps[i].hi) return true;
+  }
+  return false;
+}
+
+bool in_pacga_keep(uint64_t pc) {
+  return pc >= g_pacga_keep.lo && pc < g_pacga_keep.hi;
+}
+
+const char* patch_jscvt(uint64_t site, uint32_t insn) {
+  if (!g_npacga_regions) return "no_reg";
+  if (!pacga::is_jscvt(insn)) return "not_jscvt";
+  if (in_pacga_keep(site)) return "keep";
+  if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return "busy";
   struct Unlock {
     ~Unlock() { g_pacga_lock.clear(std::memory_order_release); }
   } unlock;
   bool code = false;
   for (int i = 0; i < g_nexec_maps && !code; ++i)
     code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
-  if (!code || *reinterpret_cast<const uint32_t*>(site) != insn) return;
+  if (!code) return "non_cache";
+  if (*reinterpret_cast<const uint32_t*>(site) != insn) return "changed";
+  bool any_room = false;
   for (int i = 0; i < g_npacga_regions; ++i) {
     pacga::Region& r = g_pacga_regions[i];
     uint64_t used = 0;
     if (!pacga::region_has_room(r, pacga::kStubBytes, &used)) continue;
+    any_room = true;
     uint32_t stub[pacga::kStubBytes / 4], branch;
     const uint64_t at = r.lo + used;
     const size_t size = pacga::emit_jscvt_stub(stub, at, r.lo + pacga::kJscvtRoutineOff, site, insn);
     if (!size || !pacga::region_has_room(r, size) || !pacga::encode_b(site, at, &branch)) continue;
-    if (!vm::write_code(at, stub, size, true)) return;
+    if (!vm::write_code(at, stub, size, true)) return "wfail";
     r.used.store(used + size, std::memory_order_release);
-    if (!vm::write_code(site, &branch, 4, true)) return;
+    if (!vm::write_code(site, &branch, 4, true)) return "wfail";
     ++g_pacga_sites;
     ILOG(kLoad, "jscvt: %#llx -> stub %#llx (%llu sites)", (unsigned long long)site,
          (unsigned long long)at, (unsigned long long)g_pacga_sites);
-    return;
+    return "ok";
   }
+  return any_room ? "range" : "full";
 }
 
 bool is_pacga_branch(uint64_t site, uint32_t insn) {
