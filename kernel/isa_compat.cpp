@@ -31,6 +31,20 @@ std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
 std::array<uint64_t, 2> g_generic_key;
+std::atomic<uint64_t> g_trap_total{0}, g_trap_jscvt{0}, g_trap_pacga{0}, g_trap_paca{0}, g_trap_sha3{0};
+
+void count_trap(std::atomic<uint64_t>& kind) {
+  kind.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t n = g_trap_total.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n == 1000 || n == 10000 || (n % 50000) == 0) {
+    logf("ikernel: isa-traps: total=%llu jscvt=%llu pacga=%llu paca=%llu sha3=%llu",
+         (unsigned long long)n,
+         (unsigned long long)g_trap_jscvt.load(std::memory_order_relaxed),
+         (unsigned long long)g_trap_pacga.load(std::memory_order_relaxed),
+         (unsigned long long)g_trap_paca.load(std::memory_order_relaxed),
+         (unsigned long long)g_trap_sha3.load(std::memory_order_relaxed));
+  }
+}
 
 fpsimd_context* fp_context(mcontext_t& m) {
   auto* p = m.__reserved;
@@ -374,16 +388,21 @@ bool emulate(ucontext_t* uc) {
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
     const uint64_t site = m.pc;
     if (!jscvt(m, insn)) return false;
+    count_trap(g_trap_jscvt);
     if (jscvt_stubs()) loader::patch_jscvt(site, insn);
     return true;
   }
-  if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
-    return sha3(m, insn);
+  if (g_sha3 && (insn & 0xff000000u) == 0xce000000u) {
+    if (!sha3(m, insn)) return false;
+    count_trap(g_trap_sha3);
+    return true;
+  }
   if (g_generic_pac && pacga::is_pacga(insn)) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;
     const unsigned rm = (insn >> 16) & 31;
     if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+    count_trap(g_trap_pacga);
     // This one is done; the next run at this site takes a stub instead, where it can.
     if (pacga_stubs()) loader::patch_pacga(m.pc, insn);
     m.pc += 4;
@@ -391,7 +410,10 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
-  if (g_address_pac && address_pac(m, insn)) return true;
+  if (g_address_pac && address_pac(m, insn)) {
+    count_trap(g_trap_paca);
+    return true;
+  }
   return rewritten_meanwhile(m.pc);
 }
 

@@ -186,7 +186,11 @@ final class LogShare {
             int kills = countOccurrences(kern, "jetsam: killed");
             int sheds = countOccurrences(kern, "shed at memory level");
             int faults = countOccurrences(kern, "host fault signal");
+            String qosPin = lastLineContaining(kern, "QoS pin:");
+            String isaTraps = lastLineContaining(kern, "isa-traps:");
             String jet = lastLineContaining(kern, "jetsam:");
+            if (qosPin != null) out.append("QosPin: ").append(trimPrefix(qosPin, "QoS pin:")).append('\n');
+            if (isaTraps != null) out.append("IsaTraps: ").append(trimPrefix(isaTraps, "isa-traps:")).append('\n');
             out.append("Jetsam: kills=").append(kills).append(" sheds=").append(sheds).append(" faults=").append(faults);
             if (jet != null) out.append(" | ").append(trimPrefix(jet, "jetsam:"));
             out.append('\n');

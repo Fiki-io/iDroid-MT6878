@@ -5,6 +5,7 @@
 
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -14,6 +15,7 @@
 #include <new>
 #include <cerrno>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -37,11 +39,20 @@ int g_fail_worker_create_count = 0;
 namespace {
 int g_base_nice = 0;           // the process's niceness at its start (inherited by forks)
 bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
+bool g_pin_usable = false;     // true on heterogeneous SoCs (>=2P, >=2E) unless IDROID_NO_QOS_PIN
 thread_local int t_nice = INT_MIN;  // the delta this thread has (INT_MIN: not set here)
+thread_local int t_cluster = -1;    // 0 = all, 1 = E-cores, 2 = P-cores
 
 void set_nice_delta(int delta) {
   if (!g_nice_usable || delta == t_nice) return;
   if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_base_nice + delta) == 0) t_nice = delta;
+}
+
+void set_cluster(int cluster) {
+  if (!g_pin_usable || cluster == t_cluster) return;
+  const auto& t = cpu_topo::info();
+  const cpu_set_t& mask = cluster == 2 ? t.p_mask : cluster == 1 ? t.e_mask : t.all_mask;
+  if (sched_setaffinity(0, sizeof(mask), &mask) == 0) t_cluster = cluster;
 }
 }  // namespace
 
@@ -55,6 +66,10 @@ void qos_nice_init() {
   const bool back = rl.rlim_cur == RLIM_INFINITY || 20 - static_cast<long>(rl.rlim_cur) <= base;
   g_base_nice = base;
   g_nice_usable = g_qos_nice && back;
+  const auto& topo = cpu_topo::info();
+  g_pin_usable = g_qos_nice && !getenv("IDROID_NO_QOS_PIN") && topo.heterogeneous &&
+                 topo.p_cpus >= 2 && topo.e_cpus >= 2;
+  logf("ikernel: QoS pin: %s (P=%d E=%d)", g_pin_usable ? "on" : "off", topo.p_cpus, topo.e_cpus);
   if (g_qos_nice && !back)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
@@ -62,14 +77,21 @@ void qos_nice_init() {
 
 // Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
 // on, which nothing here does, so a screen thread waiting on background work still gets it
-// done at a third of a processor's share under full load, not a tenth.
-constexpr int kNiceBackground = 6, kNiceUtility = 2;
+// done without stalling under full load. On big.LITTLE SoCs, pin UI/interactive work to
+// P-cores and background/maintenance work to E-cores.
+constexpr int kNiceBackground = 8, kNiceUtility = 2;
 
 void qos_nice_apply(uint32_t qos) {
-  set_nice_delta(qos == 1 || qos == 2 ? kNiceBackground : qos == 3 ? kNiceUtility : 0);
+  const bool bg = qos == 1 || qos == 2;
+  const bool fg = qos == 5 || qos == 6;
+  set_nice_delta(bg ? kNiceBackground : qos == 3 ? kNiceUtility : 0);
+  set_cluster(bg ? 1 : fg ? 2 : 0);
 }
 
-void qos_nice_background(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
+void qos_nice_background(bool background) {
+  set_nice_delta(background ? kNiceBackground : 0);
+  set_cluster(background ? 1 : 0);
+}
 
 namespace {
 
