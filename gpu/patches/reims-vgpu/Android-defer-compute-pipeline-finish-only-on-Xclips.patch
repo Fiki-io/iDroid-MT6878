@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sun, 20 Dec 2026 15:29:28 +0700
+Subject: [PATCH] Android: defer compute pipeline finish only on Xclipse or
+ opt-in
+
+On MT6878 (13bfab3, Mali-G615 MC2), unconditionally skipping
+ComputePipeline::finish() caused FirstUse::Unfinished to block the
+render thread 41 times for 19.39 s total (3.87 s max), and prevented
+ShaderPrecompile replay from warming compute pipelines into the
+VkPipelineCache.
+
+Scope the deferral to Xclipse drivers (preserving the SM-S731N RSS fix)
+or explicit IDROID_DEFER_COMPUTE=1 opt-in, so Mali compiles compute
+pipelines asynchronously on CompilePool and during precompile replay.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ .../src/rt_platform/device.rs                 |  9 ++++---
+ .../src/rt_platform/pipeline.rs               | 27 ++++++++++++++-----
+ 2 files changed, 26 insertions(+), 10 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..ff76aacb72bb1a3f5bd9d53b495bfee94b7cbfdc 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3009,10 +3009,13 @@ fn facts(
+     };
+     let barycentrics = (device.extensions().iter())
+         .any(|name| name.as_c_str() == ash::khr::fragment_shader_barycentric::NAME);
++    let name = (properties.device_name_as_c_str())
++        .map(|name| name.to_string_lossy().into_owned())
++        .unwrap_or_default();
++    #[cfg(target_os = "android")]
++    super::pipeline::note_device_name(&name);
+     Facts {
+-        name: (properties.device_name_as_c_str())
+-            .map(|name| name.to_string_lossy().into_owned())
+-            .unwrap_or_default(),
++        name,
+         registry_id: answers::registry_id(uuid),
+         vendor_id: properties.vendor_id,
+         device_id: properties.device_id,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+index 287c6e0c05517bea5fb944f1ef45b9d30f9b1801..e848e02d9a70589a35f4bda64387afdf0965e63f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/pipeline.rs
+@@ -661,15 +661,17 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+     /// here, a Vulkan one, as its text ([`finished`]): rt keeps nothing, and the state's first
+     /// dispatch makes the pipeline again.
+     fn finish(&self) -> Result<(), String> {
+-        // On Android, iOS daemons such as cameracaptured eagerly create thousands of
+-        // compute pipeline states at startup that are never dispatched. Calling
+-        // vkCreateShaderModule + vkCreateComputePipelines up front for every one of
+-        // them explodes mobile Vulkan driver RSS (measured >1.4 GB on Xclipse 940)
+-        // and trips Android LMK. Defer compute pipeline driver creation to first
+-        // dispatch / pre-pass (`prepare_dispatch`), which already handles it.
++        // On Android Xclipse 940 (or when IDROID_DEFER_COMPUTE is set), defer compute
++        // pipeline driver creation to avoid cameracaptured RSS blowups (>1.4 GB).
++        // On Mali and other Android GPUs, finish on the background compile pool (and
++        // during ShaderPrecompile replay) so first dispatch never blocks the render thread.
+         #[cfg(target_os = "android")]
+         {
+-            Ok(())
++            if DEFER_COMPUTE_FINISH.load(std::sync::atomic::Ordering::Relaxed) {
++                Ok(())
++            } else {
++                finished(self.rt.finish_pipeline())
++            }
+         }
+         #[cfg(not(target_os = "android"))]
+         {
+@@ -682,6 +684,17 @@ impl ComputePipeline<RtPlatform> for RtObj<RtComputePipeline> {
+ /// finish answers it: `Err` is rt's error's text, for the host's log, where the device counts the
+ /// create's late failure (reims-vgpu's `pipeline-finish-failed`). Nothing more is counted here:
+ /// rt counts the failure as its own `Metrics::failed_finishes`.
++#[cfg(target_os = "android")]
++static DEFER_COMPUTE_FINISH: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++#[cfg(target_os = "android")]
++pub(super) fn note_device_name(name: &str) {
++    let defer = name.contains("Xclipse") || std::env::var_os("IDROID_DEFER_COMPUTE").is_some();
++    DEFER_COMPUTE_FINISH.store(defer, std::sync::atomic::Ordering::Relaxed);
++    eprintln!("reims-vgpu: compute-finish: defer={defer} (device={name})");
++}
++
+ pub(super) fn finished(finish: Result<(), rt::Error>) -> Result<(), String> {
+     finish.map_err(|error| error.to_string())
+ }

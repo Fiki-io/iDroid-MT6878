@@ -63,3 +63,4 @@ Android-lower-AHB-BAR2-headroom-threshold-to-1024-Mi.patch
 Android-register-external-AHB-dma-buf-ranges-for-zer.patch
 Android-match-IOSurface-views-to-registered-AHB-dma-.patch
 Android-use-zero-copy-IOSurface-views-with-AHB-dmabu.patch
+Android-defer-compute-pipeline-finish-only-on-Xclips.patch
