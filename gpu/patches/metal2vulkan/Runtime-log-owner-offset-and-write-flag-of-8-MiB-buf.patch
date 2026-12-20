@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fiki-io <totoyu379@gmail.com>
-Date: Sun, 20 Dec 2026 13:11:45 +0700
+Date: Sun, 20 Dec 2026 13:16:10 +0700
 Subject: [PATCH] Runtime: log owner, offset, and write flag of >=8 MiB buffer
  flushes
 
@@ -16,7 +16,7 @@ Signed-off-by: Fiki-io <totoyu379@gmail.com>
  1 file changed, 24 insertions(+), 5 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
-index 4b9760de289545a7a1c91e61f15057c68cd8ac7c..eb1b1ad5cab3c6e2d1827545869751a3102134a7 100644
+index 4b9760de289545a7a1c91e61f15057c68cd8ac7c..5160a1bb2bd9541ab0e141ae1a014799cc84d2d2 100644
 --- a/crates/metal2vulkan-runtime/src/coherence.rs
 +++ b/crates/metal2vulkan-runtime/src/coherence.rs
 @@ -335,14 +335,33 @@ impl Ranges {
@@ -49,7 +49,7 @@ index 4b9760de289545a7a1c91e61f15057c68cd8ac7c..eb1b1ad5cab3c6e2d1827545869751a3
 +                            "pool"
 +                        };
 +                        let ann = blk.announced.load(Ordering::Relaxed);
-+                        let off = buffer.object().offset();
++                        let off = r.start;
                          eprintln!(
 -                            "metal2vulkan: peak-block: src=buf n={c} len_mib={:.2} wu={writes_unbound} ru={reads_unbound}",
 +                            "metal2vulkan: peak-block: src={tag} n={c} own={own} ann={ann} blk_mib={:.2} off_mib={:.2} len_mib={:.2} w={is_w} wu={writes_unbound} ru={reads_unbound}",
