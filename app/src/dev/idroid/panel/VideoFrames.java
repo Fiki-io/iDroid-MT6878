@@ -26,6 +26,7 @@ final class VideoFrames implements Closeable {
     private final byte[] claim = new byte[1];
     private ByteBuffer mapped, packed, reduced;
     private long device, inode;
+    private boolean isDmaBuf;
     long direct;
 
     // Keep the source resolution for ordinary video, including export and thumbnails.
@@ -48,12 +49,14 @@ final class VideoFrames implements Closeable {
 
     private static native ByteBuffer map(int fd, int length);
     private static native void unmap(ByteBuffer data);
+    private static native void flushCache(ByteBuffer data, int offset, int length);
     static native boolean reduce(ByteBuffer dst, ByteBuffer y, ByteBuffer u, ByteBuffer v, int width, int height);
 
     @Override public void close() {
         if (mapped != null) {
             unmap(mapped);
             mapped = null;
+            isDmaBuf = false;
         }
     }
 
@@ -71,8 +74,8 @@ final class VideoFrames implements Closeable {
         try (ParcelFileDescriptor copy = ParcelFileDescriptor.dup(fd)) {
             String name = Os.readlink("/proc/self/fd/" + copy.getFd());
             boolean isMemfd = "/memfd:idroid-surfaces (deleted)".equals(name);
-            boolean isDmaBuf = name.startsWith("/dmabuf:");
-            if (!isMemfd && !isDmaBuf)
+            boolean dmaBuf = name.startsWith("/dmabuf:");
+            if (!isMemfd && !dmaBuf)
                 throw new IOException("Invalid video surface storage");
             if (isMemfd && (!OsConstants.S_ISREG(st.st_mode) || st.st_uid != android.os.Process.myUid()))
                 throw new IOException("Invalid video surface");
@@ -80,8 +83,9 @@ final class VideoFrames implements Closeable {
                 mapped = map(copy.getFd(), (int) st.st_size);
                 device = st.st_dev;
                 inode = st.st_ino;
+                isDmaBuf = dmaBuf && mapped != null;
             }
-            if (isDmaBuf && mapped == null)
+            if (dmaBuf && mapped == null)
                 throw new IOException("Cannot map dma-buf video surface");
         }
     }
@@ -163,6 +167,9 @@ final class VideoFrames implements Closeable {
                     cr.position(cr.limit() - (luma / 2 - length));
                     plane(memory, cr, start + offset + length);
                 }
+            }
+            if (memory != null && mapped != null && isDmaBuf) {
+                flushCache(mapped, (int) start, offset + luma / 2);
             }
         } finally {
             if (fds != null) for (FileDescriptor fd : fds) Os.close(fd);

@@ -300,6 +300,11 @@ bool rewrite_page(uint64_t pc, const char** miss_why = nullptr, int* ranges_n = 
 // Rewrites only the exact trapping word at pc inside a tracked JIT / anonymous executable region.
 // Never scans neighboring words (avoiding literal pools) and never uses mremap (preserving shared
 // writable aliases used by JavaScriptCore MAP_JIT).
+bool in_jit_ranges(uint64_t pc) {
+  Hold hold(g_ranges_lock);
+  return g_jit_ranges.contains(pc);
+}
+
 bool rewrite_jit_word(uint64_t pc, uint32_t insn, uint32_t plain, const char** miss_why = nullptr) {
   if ((pc & 3) || !plain) return false;
   uint64_t patched = 0, wfail = 0;
@@ -595,7 +600,19 @@ bool emulate(ucontext_t* uc) {
     const uint64_t site = m.pc;
     if (!jscvt(m, insn)) return false;
     count_trap(g_trap_jscvt);
-    if (jscvt_stubs()) record_jscvt_miss(site, insn, loader::patch_jscvt(site, insn));
+    if (jscvt_stubs()) {
+      const char* why = loader::patch_jscvt(site, insn);
+      if (strcmp(why, "non_cache") == 0 && !loader::in_shared_cache_exec(site) && in_jit_ranges(site)) {
+        uint32_t branch = 0;
+        const char* jwhy = loader::emit_jit_jscvt_stub(site, insn, &branch);
+        if (strcmp(jwhy, "ok") == 0) {
+          why = rewrite_jit_word(site, insn, branch) ? "ok" : "jit_wfail";
+        } else {
+          why = jwhy;
+        }
+      }
+      record_jscvt_miss(site, insn, why);
+    }
     return true;
   }
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u) {

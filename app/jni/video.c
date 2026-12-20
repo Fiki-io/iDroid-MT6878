@@ -90,3 +90,32 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_VideoFrames_unmap(JNIEnv* e, jclass
   jlong bytes = (*e)->GetDirectBufferCapacity(e, data);
   if (p && bytes > 0) munmap(p, (size_t)bytes);
 }
+
+JNIEXPORT void JNICALL Java_dev_idroid_panel_VideoFrames_flushCache(JNIEnv* e, jclass type,
+    jobject data, jint offset, jint length) {
+  (void)type;
+  if (!data || offset < 0 || length <= 0) return;
+  uint8_t* p = (*e)->GetDirectBufferAddress(e, data);
+  jlong cap = (*e)->GetDirectBufferCapacity(e, data);
+  if (!p || cap <= 0 || offset >= cap) return;
+  size_t len = (size_t)length;
+  if ((jlong)offset + (jlong)len > cap) len = (size_t)(cap - offset);
+#if defined(__aarch64__)
+  static size_t line = 0;
+  if (!line) {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    line = (size_t)4 << ((ctr >> 16) & 0xf);
+    if (line < 16 || line > 256) line = 64;
+  }
+  uintptr_t start = (uintptr_t)(p + offset) & ~(line - 1);
+  uintptr_t end = (uintptr_t)(p + offset + len);
+  for (uintptr_t addr = start; addr < end; addr += line) {
+    __asm__ volatile("dc cvac, %0" : : "r"(addr) : "memory");
+  }
+  __asm__ volatile("dsb ish" : : : "memory");
+#else
+  (void)p;
+  (void)len;
+#endif
+}

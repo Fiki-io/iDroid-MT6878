@@ -70,6 +70,8 @@ vm::Range g_exec_maps[kMaxExecMaps];
 int g_nexec_maps;
 pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
+pacga::Region g_jit_stub;  // per-process FJCVTZS stub pool near vm::kAllocHint for MAP_JIT
+uint64_t g_jit_stub_sites;
 vm::Range g_pacga_keep;  // code that checks its own bytes: never rewritten
 uint64_t g_pacga_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
@@ -723,6 +725,34 @@ vm::Range image_text(const char* name) {
 // here, executable and read-only like the cache, and kept with it across exec, as are the
 // sites rewritten to branch into them.
 constexpr uint64_t kPacgaRegionBytes = 0x80000;  // 512 KiB: some 7,700 stubs
+constexpr uint64_t kJitStubBytes = 0x20000;      // 128 KiB: ~1,800 MAP_JIT FJCVTZS stubs
+void reserve_jit_stub_region() {
+  g_jit_stub.lo = 0;
+  g_jit_stub.hi = 0;
+  g_jit_stub.used.store(0, std::memory_order_relaxed);
+  g_jit_stub_sites = 0;
+  if (!isa_compat::jscvt_stubs()) return;
+  const uint64_t lo = vm::kAllocHint;
+  if (!vm::is_free(lo, kJitStubBytes)) return;
+  void* mem = mmap(reinterpret_cast<void*>(lo), kJitStubBytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (mem == MAP_FAILED) return;
+  uint8_t* base = static_cast<uint8_t*>(mem);
+  const size_t rsize = pacga::emit_jscvt_routine(base);
+  if (!rsize) {
+    munmap(mem, kJitStubBytes);
+    return;
+  }
+  __builtin___clear_cache(reinterpret_cast<char*>(base), reinterpret_cast<char*>(base) + rsize);
+  if (mprotect(mem, kJitStubBytes, PROT_READ | PROT_EXEC) != 0) {
+    munmap(mem, kJitStubBytes);
+    return;
+  }
+  vm::mark(lo, kJitStubBytes, true);
+  g_jit_stub.lo = lo;
+  g_jit_stub.hi = lo + kJitStubBytes;
+  g_jit_stub.used.store(pacga::kJscvtRoutineBytes, std::memory_order_release);
+}
 void reserve_pacga_regions() {
   g_npacga_regions = 0;
   g_pacga_sites = 0;
@@ -754,6 +784,7 @@ void reserve_pacga_regions() {
     r.hi = lo + kPacgaRegionBytes;
     r.used.store(pacga::kFirstStubOff, std::memory_order_release);
   }
+  reserve_jit_stub_region();
   ILOG(kLoad, "pacga/jscvt: %d stub regions beside %d code mappings", g_npacga_regions, g_nexec_maps);
 }
 
@@ -981,7 +1012,37 @@ const char* patch_jscvt(uint64_t site, uint32_t insn) {
   return any_room ? "range" : "full";
 }
 
+const char* emit_jit_jscvt_stub(uint64_t site, uint32_t insn, uint32_t* branch_out) {
+  if (!branch_out) return "bad";
+  if (g_jit_stub.lo == 0 || g_jit_stub.hi <= g_jit_stub.lo) return "no_jreg";
+  if (!pacga::is_jscvt(insn)) return "not_jscvt";
+  if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return "busy";
+  struct Unlock {
+    ~Unlock() { g_pacga_lock.clear(std::memory_order_release); }
+  } unlock;
+  uint64_t used = 0;
+  if (!pacga::region_has_room(g_jit_stub, pacga::kStubBytes, &used)) return "jfull";
+  uint32_t stub[pacga::kStubBytes / 4], branch;
+  const uint64_t at = g_jit_stub.lo + used;
+  const size_t size = pacga::emit_jscvt_stub(stub, at, g_jit_stub.lo, site, insn);
+  if (!size || !pacga::region_has_room(g_jit_stub, size) || !pacga::encode_b(site, at, &branch))
+    return "jrange";
+  if (!vm::write_code(at, stub, size, true)) return "jwfail";
+  g_jit_stub.used.store(used + size, std::memory_order_release);
+  ++g_jit_stub_sites;
+  *branch_out = branch;
+  return "ok";
+}
+
 bool is_pacga_branch(uint64_t site, uint32_t insn) {
+  if (g_jit_stub.lo && g_jit_stub.hi > g_jit_stub.lo) {
+    uint64_t target = 0;
+    if (pacga::decode_b(site, insn, &target) && (target & 3u) == 0) {
+      const uint64_t used = g_jit_stub.used.load(std::memory_order_acquire);
+      if (target >= g_jit_stub.lo + pacga::kJscvtRoutineBytes && target < g_jit_stub.lo + used)
+        return true;
+    }
+  }
   if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return false;
   bool code = false;
   for (int i = 0; i < g_nexec_maps && !code; ++i)
@@ -995,6 +1056,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
       !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
+    reserve_jit_stub_region();
     g_nknown = 0;
     register_file(g_cache.dev, g_cache.ino, cache_guest_path());
     for (int f = 0; f < g_nwr_files; ++f) {

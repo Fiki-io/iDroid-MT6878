@@ -43,6 +43,9 @@ void patch_pacga(uint64_t site, uint32_t insn);
 // Same inline-stub rewriting for FJCVTZS Wd, Dn on Armv8.2 cores without FEAT_JSCVT.
 // Returns "ok" when patched, or a short reason string explaining why it was skipped.
 const char* patch_jscvt(uint64_t site, uint32_t insn);
+// Emits an inline FJCVTZS stub for a MAP_JIT site into the per-process stub region at
+// vm::kAllocHint and returns the `B stub` instruction via `branch_out` (caller patches `site`).
+const char* emit_jit_jscvt_stub(uint64_t site, uint32_t insn, uint32_t* branch_out);
 // True when `pc` lies inside one of the dyld shared cache's executable mappings.
 bool in_shared_cache_exec(uint64_t pc);
 // True when `pc` lies inside a self-checking image range (e.g. libcorecrypto.dylib).
