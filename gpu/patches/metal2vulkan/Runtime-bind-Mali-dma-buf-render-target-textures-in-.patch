@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sun, 20 Dec 2026 14:44:54 +0700
+Subject: [PATCH] Runtime: bind Mali dma-buf render-target textures in-block
+
+On MT6878 (b82f5c1), excluding COLOR_ATTACHMENT from Explicit::InBlock
+sent 780x1708 BGRA8_SRGB dma-buf textures (usage=0x93) through
+Explicit::DmaBuf with non-zero pPlaneLayouts[0].offset (192495616),
+which Mali proprietary drivers refuse (cause=Refused laid=(0,0)),
+forcing 1199 copies (2705.6 MB), 288082 homeMoves, and 51949 barriers.
+
+Use Explicit::InBlock (plane offset 0, vkBindImageMemory at base + at)
+for all explicit Laid::DmaBuf images when non_coherent_dmabuf_import is
+enabled; unfit_explicit_in_block still enforces alignment, dedicated,
+memory-type, render-reach, and restore_limit checks and falls back
+safely to Form::Copied if Mali refuses any usage. Keep
+explicit_host_usage_allowed for Laid::HostMemory unchanged.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d43ed7bc2c30daef814c4e095e0a8dcda46f4bf5..516c913eecfc442c898b0e7bc5ef9822bf5905f0 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5965,8 +5965,7 @@ fn over_bind(
+     let reach = render_reach(rows, buffer_tail);
+     let (explicit, span) = match laid {
+         Some(Laid::DmaBuf { explicit: true, .. })
+-            if core.imports.non_coherent_dmabuf_import
+-                && explicit_host_usage_allowed(plan.linear_usage()) =>
++            if core.imports.non_coherent_dmabuf_import =>
+         {
+             (Explicit::InBlock, None)
+         }
