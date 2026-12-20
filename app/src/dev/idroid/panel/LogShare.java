@@ -73,6 +73,7 @@ final class LogShare {
             String surfAlias = lastLineOr(gpuTail, gpuHead, "alias hit for IOSurface");
             String surfZc = lastLineOr(gpuTail, gpuHead, "enabling zero-copy IOSurface views");
             String compFin = lastLineOr(gpuTail, gpuHead, "compute-finish:");
+            String cohMode = lastLineOr(gpuTail, gpuHead, "coherence-mode:");
             String surfAhb = lastLineOr(gpuTail, gpuHead, "surf-ram: AHB");
             String disp = lastLineOr(gpuTail, gpuHead, "gpu-host: the display:");
             String hint = lastLineOr(gpuTail, gpuHead, "the frame hint:");
@@ -104,6 +105,7 @@ final class LogShare {
             if (surfAlias != null) out.append("SurfAlias: ").append(trimPrefix(surfAlias, "ahb-region:")).append('\n');
             if (surfZc != null) out.append("SurfZC: ").append(trimPrefix(surfZc, "ahb-region:")).append('\n');
             if (compFin != null) out.append("ComputeFin: ").append(trimPrefix(compFin, "compute-finish:")).append('\n');
+            if (cohMode != null) out.append("CohMode: ").append(trimPrefix(cohMode, "coherence-mode:")).append('\n');
             if (disp != null) out.append("Display: ").append(trimPrefix(disp, "the display:")).append('\n');
             if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');
             if (blkHeap != null) out.append("BlkHeap: ").append(trimPrefix(blkHeap, "peak-block:")).append('\n');

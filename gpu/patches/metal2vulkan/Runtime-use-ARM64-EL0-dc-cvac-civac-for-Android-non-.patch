@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sun, 20 Dec 2026 22:54:45 +0700
+Subject: [PATCH] Runtime: use ARM64 EL0 dc cvac/civac for Android non-coherent
+ sync
+
+On MT6878 (1f87716), non-coherent dma-buf coherence maintenance spent
+4.27 s in 88,714 vkFlushMappedMemoryRanges calls (71.3 GB) plus
+0.43 s in 7,481 vkInvalidateMappedMemoryRanges calls (8.9 GB), with
+single 4.63 MiB calls spiking to 5.54 ms (0.84 GB/s) through ARM
+Mali's Vulkan driver.
+
+Record the mapped base virtual address on coherence::Range (excluded
+from PartialEq/Ord so merge order is unchanged) and, on aarch64
+Android, flush with unprivileged EL0 dc cvac + one dsb sy per batch
+and settle in a single dc civac + dsb sy pass instead of two Vulkan
+driver calls. Fall back to Vulkan calls if any range has base_va == 0
+or when IDROID_VK_COHERENCE is set.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 158 ++++++++++++++++---
+ 1 file changed, 135 insertions(+), 23 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 863da4544281332770f42d4198269bb2726f255f..1918ec4208d85615efc82798b32752e15f65a859 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -82,36 +82,30 @@ const ON_STACK: usize = 8;
+ /// A range of mapped memory: its allocation, and its first and end bytes there, each a multiple
+ /// of the device's `nonCoherentAtomSize` or the allocation's end.
+ #[derive(Clone, Copy, Debug)]
+-#[cfg_attr(
+-    not(feature = "coherence-trace"),
+-    derive(PartialEq, Eq, PartialOrd, Ord)
+-)]
+ pub(crate) struct Range {
+     memory: vk::DeviceMemory,
+     start: u64,
+     end: u64,
++    /// Host virtual address of `memory` offset 0 when mapped (`0` when unknown).
++    base_va: usize,
+     #[cfg(feature = "coherence-trace")]
+     trace: [u64; 3], // original range count, original bytes, atom-aligned bytes
+ }
+ 
+-#[cfg(feature = "coherence-trace")]
+ impl PartialEq for Range {
+     fn eq(&self, other: &Self) -> bool {
+         self.cmp(other).is_eq()
+     }
+ }
+ 
+-#[cfg(feature = "coherence-trace")]
+ impl Eq for Range {}
+ 
+-#[cfg(feature = "coherence-trace")]
+ impl PartialOrd for Range {
+     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+         Some(self.cmp(other))
+     }
+ }
+ 
+-#[cfg(feature = "coherence-trace")]
+ impl Ord for Range {
+     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+         (self.memory, self.start, self.end).cmp(&(other.memory, other.start, other.end))
+@@ -127,6 +121,17 @@ impl Range {
+         len: u64,
+         limit: u64,
+         atom: u64,
++    ) -> Option<Range> {
++        Self::widened_at(memory, offset, len, limit, atom, 0)
++    }
++
++    fn widened_at(
++        memory: vk::DeviceMemory,
++        offset: u64,
++        len: u64,
++        limit: u64,
++        atom: u64,
++        base_va: usize,
+     ) -> Option<Range> {
+         if len == 0 {
+             return None;
+@@ -135,6 +140,7 @@ impl Range {
+             memory,
+             start: offset - offset % atom,
+             end: (offset + len).next_multiple_of(atom).min(limit),
++            base_va,
+             #[cfg(feature = "coherence-trace")]
+             trace: [
+                 1,
+@@ -162,13 +168,16 @@ impl Range {
+             note_import_memory(memory.device_memory());
+         }
+         let base = memory.base();
++        let ptr = memory.mapping.map(|m| m.get().as_ptr() as usize).unwrap_or(0);
++        let base_va = ptr.wrapping_sub(base as usize);
+         let len = len.min(memory.len.saturating_sub(offset));
+-        Range::widened(
++        Range::widened_at(
+             memory.device_memory(),
+             base + offset,
+             len,
+             base + memory.len,
+             atom,
++            base_va,
+         )
+     }
+ 
+@@ -238,6 +247,9 @@ pub(crate) fn merge(ranges: &mut Vec<Range>) {
+         let meets = last.memory == next.memory && next.start <= last.end;
+         if meets {
+             last.end = last.end.max(next.end);
++            if last.base_va == 0 {
++                last.base_va = next.base_va;
++            }
+             #[cfg(feature = "coherence-trace")]
+             add_trace(&mut last.trace, next.trace);
+         }
+@@ -457,6 +469,94 @@ fn is_import_memory(mem: vk::DeviceMemory) -> bool {
+     false
+ }
+ 
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++fn arm64_dmin_line() -> usize {
++    static LINE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *LINE.get_or_init(|| {
++        let ctr: u64;
++        // SAFETY: CTR_EL0 is readable at EL0 on AArch64 Linux/Android.
++        unsafe {
++            std::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr, options(nostack, nomem, preserves_flags));
++        }
++        let line = 4usize << ((ctr >> 16) & 0xf);
++        if (16..=256).contains(&line) && line.is_power_of_two() {
++            line
++        } else {
++            64
++        }
++    })
++}
++
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++fn arm64_dc_enabled(ranges: &[Range]) -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let enabled = *ON.get_or_init(|| {
++        let on = std::env::var_os("IDROID_VK_COHERENCE").is_none();
++        let line = arm64_dmin_line();
++        if on {
++            eprintln!("metal2vulkan: coherence-mode: arm64-dc (line={line}B)");
++        } else {
++            eprintln!("metal2vulkan: coherence-mode: vulkan (IDROID_VK_COHERENCE set)");
++        }
++        on
++    });
++    enabled && ranges.iter().all(|r| r.base_va != 0)
++}
++
++#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
++fn arm64_dc_enabled(_ranges: &[Range]) -> bool {
++    false
++}
++
++/// Cleans D-cache lines by VA to PoC for `ranges` using unprivileged EL0 `dc cvac` + one `dsb sy`,
++/// avoiding per-call Mali Vulkan driver mutex / kernel ioctl overhead on unified LPDDR5X memory.
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++unsafe fn arm64_dc_clean(ranges: &[Range]) {
++    let line = arm64_dmin_line();
++    let mask = !(line - 1);
++    for r in ranges {
++        let mut addr = r.base_va.wrapping_add(r.start as usize) & mask;
++        let end = r.base_va.wrapping_add(r.end as usize);
++        while addr < end {
++            // SAFETY: caller guarantees `[base_va + start, base_va + end)` is live mapped memory.
++            unsafe {
++                std::arch::asm!("dc cvac, {0}", in(reg) addr, options(nostack, preserves_flags));
++            }
++            addr = addr.wrapping_add(line);
++        }
++    }
++    unsafe {
++        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
++    }
++}
++
++/// Cleans and invalidates D-cache lines by VA to PoC in a single pass (`dc civac` + one `dsb sy`).
++#[cfg(all(target_os = "android", target_arch = "aarch64"))]
++unsafe fn arm64_dc_clean_invalidate(ranges: &[Range]) {
++    let line = arm64_dmin_line();
++    let mask = !(line - 1);
++    for r in ranges {
++        let mut addr = r.base_va.wrapping_add(r.start as usize) & mask;
++        let end = r.base_va.wrapping_add(r.end as usize);
++        while addr < end {
++            // SAFETY: caller guarantees `[base_va + start, base_va + end)` is live mapped memory.
++            unsafe {
++                std::arch::asm!("dc civac, {0}", in(reg) addr, options(nostack, preserves_flags));
++            }
++            addr = addr.wrapping_add(line);
++        }
++    }
++    unsafe {
++        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
++    }
++}
++
++#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
++unsafe fn arm64_dc_clean(_ranges: &[Range]) {}
++
++#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
++unsafe fn arm64_dc_clean_invalidate(_ranges: &[Range]) {}
++
+ impl Coherence {
+     /// The device's coherence, where its Shared type (`types.shared` of `memory`) lacks
+     /// `VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`; `None` where it has it. `atom` is the device's
+@@ -532,11 +632,17 @@ impl Coherence {
+         // SAFETY: each range is of an allocation the runtime maps whole and keeps while the range
+         // is named (a block a command buffer or upload keeps, a staging region, the zero source),
+         // its ends at atoms or the allocation's end.
+-        let (failed, nanos) = with_mapped(ranges, |mapped| unsafe {
++        let (failed, nanos) = if arm64_dc_enabled(ranges) {
+             let called = host_time();
+-            let failed = core.device.flush_mapped_memory_ranges(mapped).is_err();
+-            (failed, host_time().saturating_sub(called))
+-        });
++            unsafe { arm64_dc_clean(ranges) };
++            (false, host_time().saturating_sub(called))
++        } else {
++            with_mapped(ranges, |mapped| unsafe {
++                let called = host_time();
++                let failed = core.device.flush_mapped_memory_ranges(mapped).is_err();
++                (failed, host_time().saturating_sub(called))
++            })
++        };
+         let total = bytes(ranges);
+         let mut pool_b: u64 = 0;
+         let mut imp_b: u64 = 0;
+@@ -640,17 +746,23 @@ impl Coherence {
+         }
+         // SAFETY: as in `flush`.
+         let [(flushed, flush_nanos), (invalidated, invalidate_nanos)] =
+-            with_mapped(ranges, |mapped| unsafe {
++            if arm64_dc_enabled(ranges) {
+                 let called = host_time();
+-                let flushed = core.device.flush_mapped_memory_ranges(mapped).is_err();
+-                let returned = host_time();
+-                let invalidated = core.device.invalidate_mapped_memory_ranges(mapped).is_err();
+-                let after = host_time();
+-                [
+-                    (flushed, returned.saturating_sub(called)),
+-                    (invalidated, after.saturating_sub(returned)),
+-                ]
+-            });
++                unsafe { arm64_dc_clean_invalidate(ranges) };
++                [(false, host_time().saturating_sub(called)), (false, 0)]
++            } else {
++                with_mapped(ranges, |mapped| unsafe {
++                    let called = host_time();
++                    let flushed = core.device.flush_mapped_memory_ranges(mapped).is_err();
++                    let returned = host_time();
++                    let invalidated = core.device.invalidate_mapped_memory_ranges(mapped).is_err();
++                    let after = host_time();
++                    [
++                        (flushed, returned.saturating_sub(called)),
++                        (invalidated, after.saturating_sub(returned)),
++                    ]
++                })
++            };
+         let bytes = bytes(ranges);
+         if bytes >= (1 << 20) {
+             use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
