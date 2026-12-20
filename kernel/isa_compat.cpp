@@ -4,6 +4,7 @@
 
 #include <asm/sigcontext.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -231,7 +232,17 @@ bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
 // copied, and only what the Mach-O header calls instructions is looked at. PACGA and FJCVTZS have no
 // plain form and go on being done in software.
 plain_forms::CodeRanges g_ranges;
+plain_forms::CodeRanges g_jit_ranges;
+plain_forms::CodeRanges g_jit_rwx_ranges;
 Lock g_ranges_lock;
+std::atomic<uint64_t> g_jit_patched{0};
+std::atomic<uint64_t> g_jit_wfail{0};
+
+void log_jit_stats(uint64_t patched, uint64_t wfail, int err, uint64_t pc) {
+  logf("ikernel: jit-paca: exe=%s patched=%llu wfail=%llu err=%d pc=%#llx",
+       exe_base(), (unsigned long long)patched, (unsigned long long)wfail, err,
+       (unsigned long long)pc);
+}
 
 plain_forms::Lacks lacks() {
   return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
@@ -286,12 +297,58 @@ bool rewrite_page(uint64_t pc, const char** miss_why = nullptr, int* ranges_n = 
   return done;
 }
 
+// Rewrites only the exact trapping word at pc inside a tracked JIT / anonymous executable region.
+// Never scans neighboring words (avoiding literal pools) and never uses mremap (preserving shared
+// writable aliases used by JavaScriptCore MAP_JIT).
+bool rewrite_jit_word(uint64_t pc, uint32_t insn, uint32_t plain, const char** miss_why = nullptr) {
+  if ((pc & 3) || !plain) return false;
+  uint64_t patched = 0, wfail = 0;
+  int fail_err = 0;
+  bool ok = false;
+  {
+    Hold hold(g_ranges_lock);
+    if (!g_jit_ranges.contains(pc)) return false;
+    auto* target = reinterpret_cast<uint32_t*>(pc);
+    const uint32_t cur = __atomic_load_n(target, __ATOMIC_ACQUIRE);
+    if (cur == plain) return true;
+    if (cur != insn) {
+      if (miss_why) *miss_why = "jit_chg";
+      return false;
+    }
+    const bool already_rw = g_jit_rwx_ranges.contains(pc);
+    const int saved_errno = errno;
+    void* page = reinterpret_cast<void*>(vm::round_down(pc));
+    if (!already_rw && mprotect(page, vm::kPage, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+      fail_err = errno;
+      errno = saved_errno;
+      wfail = g_jit_wfail.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (miss_why) *miss_why = "jit_wfail";
+    } else {
+      __atomic_store_n(target, plain, __ATOMIC_RELEASE);
+      char* cp = reinterpret_cast<char*>(pc);
+      __builtin___clear_cache(cp, cp + 4);
+      if (!already_rw) mprotect(page, vm::kPage, PROT_READ | PROT_EXEC);
+      errno = saved_errno;
+      patched = g_jit_patched.fetch_add(1, std::memory_order_relaxed) + 1;
+      ok = true;
+    }
+  }
+  if (ok && (patched == 1 || patched == 100 || patched == 1000 || patched == 5000 ||
+             patched == 10000 || (patched % 50000) == 0)) {
+    log_jit_stats(patched, g_jit_wfail.load(std::memory_order_relaxed), 0, pc);
+  } else if (!ok && wfail && (wfail == 1 || wfail == 100 || wfail == 1000)) {
+    log_jit_stats(g_jit_patched.load(std::memory_order_relaxed), wfail, fail_err, pc);
+  }
+  return ok;
+}
+
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
   if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
   Hold hold(g_ranges_lock);
-  return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
+  return (g_ranges.contains(pc) || g_jit_ranges.contains(pc)) &&
+         plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
 
 // The cache already contains unsigned addresses and ikernel disables guest
@@ -465,14 +522,26 @@ void note_image(uint64_t header, uint64_t len) {
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
 }
 
+void note_jit(uint64_t addr, uint64_t len, bool writable) {
+  if (!len) return;
+  Hold hold(g_ranges_lock);
+  g_jit_ranges.forget(addr, addr + len);
+  g_jit_rwx_ranges.forget(addr, addr + len);
+  g_jit_ranges.add(addr, addr + len);
+  if (writable) g_jit_rwx_ranges.add(addr, addr + len);
+}
+
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
+  g_jit_ranges.copy(src, dst, len);
 }
 
 void forget(uint64_t addr, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.forget(addr, addr + len);
+  g_jit_ranges.forget(addr, addr + len);
+  g_jit_rwx_ranges.forget(addr, addr + len);
 }
 
 void reset_after_fork() {
@@ -483,6 +552,8 @@ void reset_after_fork() {
 void forget_all() {
   reset_after_fork();
   g_ranges.count = 0;
+  g_jit_ranges.count = 0;
+  g_jit_rwx_ranges.count = 0;
 }
 
 bool emulate(ucontext_t* uc) {
@@ -493,7 +564,7 @@ bool emulate(ucontext_t* uc) {
   const uint32_t op = insn & 0xffffffe0u;
   if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
     g_cntpct.store(true, std::memory_order_relaxed);
-    if (rewrite_page(m.pc)) return true;
+    if (rewrite_page(m.pc) || rewrite_jit_word(m.pc, insn, 0xd53be040u | (insn & 31u))) return true;
   }
   if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
       op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
@@ -516,8 +587,10 @@ bool emulate(ucontext_t* uc) {
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
   const char* paca_why = nullptr;
   int ranges_n = 0;
-  const bool has_plain = plain_forms::plain_form(insn, lacks()) != 0;
-  if (has_plain && rewrite_page(m.pc, &paca_why, &ranges_n)) return true;
+  const uint32_t plain = plain_forms::plain_form(insn, lacks());
+  const bool has_plain = plain != 0;
+  if (has_plain && (rewrite_page(m.pc, &paca_why, &ranges_n) ||
+                    rewrite_jit_word(m.pc, insn, plain, &paca_why))) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
     const uint64_t site = m.pc;
     if (!jscvt(m, insn)) return false;

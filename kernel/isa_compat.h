@@ -25,6 +25,10 @@ bool emulate(ucontext_t* uc);
 // of its file after it, executable and private to this process. Its pages lose the instructions
 // this processor lacks as they first trap. Nothing for bytes that are no arm64 Mach-O.
 void note_image(uint64_t header, uint64_t len);
+// Runtime-generated executable code (MAP_JIT / anonymous executable mappings): only the exact
+// trapping instruction word is rewritten in place (never neighboring words/literal pools), and
+// without mremap fallback so shared writable aliases stay intact.
+void note_jit(uint64_t addr, uint64_t len, bool writable);
 // Code of such an image mapped a second time, at dst (libobjc makes methods from blocks by
 // remapping a page of trampolines, each of which ends in an authenticated branch).
 void note_copy(uint64_t src, uint64_t dst, uint64_t len);

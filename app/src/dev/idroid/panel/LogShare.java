@@ -188,11 +188,13 @@ final class LogShare {
             int faults = countOccurrences(kern, "host fault signal");
             String qosPin = lastLineContaining(kern, "QoS pin:");
             String isaTraps = lastLineContaining(kern, "isa-traps:");
+            String jitPaca = lastLineContaining(kern, "jit-paca:");
             String pacaMiss = lastLineContaining(kern, "paca-miss:");
             String jscvtMiss = lastLineContaining(kern, "jscvt-miss:");
             String jet = lastLineContaining(kern, "jetsam:");
             if (qosPin != null) out.append("QosPin: ").append(trimPrefix(qosPin, "QoS pin:")).append('\n');
             if (isaTraps != null) out.append("IsaTraps: ").append(trimPrefix(isaTraps, "isa-traps:")).append('\n');
+            if (jitPaca != null) out.append("JitPaca: ").append(trimPrefix(jitPaca, "jit-paca:")).append('\n');
             if (pacaMiss != null) out.append("PacaMiss: ").append(trimPrefix(pacaMiss, "paca-miss:")).append('\n');
             if (jscvtMiss != null) out.append("JscvtMiss: ").append(trimPrefix(jscvtMiss, "jscvt-miss:")).append('\n');
             out.append("Jetsam: kills=").append(kills).append(" sheds=").append(sheds).append(" faults=").append(faults);

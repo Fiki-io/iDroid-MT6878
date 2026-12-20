@@ -1230,6 +1230,8 @@ Sys do_mmap(const uint64_t* a) {
       if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
     }
     mprotect(r, len, prot);
+  } else if (anon && (prot & PROT_EXEC)) {
+    isa_compat::note_jit(addr, len, (prot & PROT_WRITE) != 0);
   }
   // XNU arm64 uses 16 KiB pages, so the partial final 16 KiB page of a regular file is zero-filled
   // to the 16 KiB boundary. On a 4 KiB Linux host, Linux only backs through the 4 KiB boundary
