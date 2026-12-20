@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sun, 20 Dec 2026 12:42:12 +0700
+Subject: [PATCH] Runtime: track 8 MiB imports and pinpoint 16 MiB coherence
+ source
+
+Lower LIVE_RANGE_THRESHOLD from 32 MiB to 8 MiB so 16 MiB non-coherent
+imports also flush only live buffer/heap ranges instead of the whole block.
+
+Emit rate-limited peak-block lines for >=8 MiB heap, declare_read_block,
+and bound buffer coherence ranges with own={pool|import}, ann, live_mib,
+and hit counts so the remaining 16.00 MiB flush storm can be pinpointed
+directly from summary.txt.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 73 ++++++++++++++------
+ crates/metal2vulkan-runtime/src/memory.rs    |  2 +-
+ 2 files changed, 53 insertions(+), 22 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 1e1991b62c86057a63d2d5d8a22de303e1772c22..4b9760de289545a7a1c91e61f15057c68cd8ac7c 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -199,6 +199,35 @@ fn extend_block_ranges(block: &crate::memory::Block, atom: u64, out: &mut Vec<Ra
+     }
+ }
+ 
++fn log_big_block(src: &str, block: &crate::memory::Block, declared: bool, wu: bool, ru: bool) {
++    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++    static LOGGED: AtomicUsize = AtomicUsize::new(0);
++    static PEAK: AtomicU64 = AtomicU64::new(0);
++    static COUNT_HEAP: AtomicU64 = AtomicU64::new(0);
++    static COUNT_READ: AtomicU64 = AtomicU64::new(0);
++    let (live_bytes, spans) = block.live_summary();
++    let c = if src == "read" {
++        COUNT_READ.fetch_add(1, Ordering::Relaxed) + 1
++    } else {
++        COUNT_HEAP.fetch_add(1, Ordering::Relaxed) + 1
++    };
++    let prev = PEAK.load(Ordering::Relaxed);
++    let is_peak = live_bytes >= (8 << 20) && live_bytes > prev.saturating_add(prev / 4);
++    let milestone = c == 1 || c == 50 || c == 500 || c == 2000;
++    if (is_peak || milestone) && LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
++        if is_peak {
++            PEAK.fetch_max(live_bytes, Ordering::Relaxed);
++        }
++        let own = if block.memory.own.is_some() { "import" } else { "pool" };
++        let ann = block.announced.load(Ordering::Relaxed);
++        eprintln!(
++            "metal2vulkan: peak-block: src={src} n={c} own={own} ann={ann} len_mib={:.2} live_mib={:.2} spans={spans} d={declared} wu={wu} ru={ru}",
++            block.memory.len as f64 / 1048576.0,
++            live_bytes as f64 / 1048576.0,
++        );
++    }
++}
++
+ /// Puts `ranges` in order, in place, each pair that meets or touches in one allocation made one.
+ pub(crate) fn merge(ranges: &mut Vec<Range>) {
+     ranges.sort_unstable();
+@@ -302,32 +331,31 @@ impl Ranges {
+         let atom = recorded.atom;
+         let mut written = recorded.writes.ranges.clone();
+         let mut reached: Vec<Range> = (kept.buffers.iter())
+-            .filter_map(|buffer| buffer.shared_range(atom))
++            .filter_map(|buffer| {
++                let r = buffer.shared_range(atom)?;
++                if r.bytes() >= (8 << 20) {
++                    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++                    static LOGGED_BUF: AtomicUsize = AtomicUsize::new(0);
++                    static COUNT_BUF: AtomicU64 = AtomicU64::new(0);
++                    let c = COUNT_BUF.fetch_add(1, Ordering::Relaxed) + 1;
++                    if (c == 1 || c == 50 || c == 500 || c == 2000)
++                        && LOGGED_BUF.fetch_add(1, Ordering::Relaxed) < 8
++                    {
++                        eprintln!(
++                            "metal2vulkan: peak-block: src=buf n={c} len_mib={:.2} wu={writes_unbound} ru={reads_unbound}",
++                            r.bytes() as f64 / 1048576.0,
++                        );
++                    }
++                }
++                Some(r)
++            })
+             .collect();
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+             let need_write = !declared || writes_unbound;
+             let need_read = reads_unbound;
+-            if (need_write || need_read) && block.memory.len >= (16 << 20) {
+-                use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+-                static LOGGED_BLK: AtomicUsize = AtomicUsize::new(0);
+-                static PEAK_LIVE: AtomicU64 = AtomicU64::new(0);
+-                let (live_bytes, spans) = block.live_summary();
+-                let prev = PEAK_LIVE.load(Ordering::Relaxed);
+-                let new_peak = live_bytes >= (16 << 20) && live_bytes > prev.saturating_add(prev / 4);
+-                if new_peak {
+-                    PEAK_LIVE.fetch_max(live_bytes, Ordering::Relaxed);
+-                }
+-                let n = LOGGED_BLK.load(Ordering::Relaxed);
+-                if n < 6 || (new_peak && n < 14) {
+-                    LOGGED_BLK.fetch_add(1, Ordering::Relaxed);
+-                    eprintln!(
+-                        "metal2vulkan: 16m-block: len_mib={:.2} live_mib={:.2} spans={} declared={declared} writes_unbound={writes_unbound} reads_unbound={reads_unbound}",
+-                        block.memory.len as f64 / 1048576.0,
+-                        live_bytes as f64 / 1048576.0,
+-                        spans,
+-                    );
+-                }
++            if (need_write || need_read) && block.memory.len >= (8 << 20) {
++                log_big_block("heap", block, declared, writes_unbound, reads_unbound);
+             }
+             if need_write {
+                 extend_block_ranges(block, atom, &mut written);
+@@ -336,6 +364,9 @@ impl Ranges {
+             }
+         }
+         for block in read_blocks {
++            if block.memory.len >= (8 << 20) {
++                log_big_block("read", block, false, writes_unbound, reads_unbound);
++            }
+             extend_block_ranges(block, atom, &mut reached);
+         }
+         for texture in kept.textures.iter() {
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index bf93060e315cdc1505bc845f848d72a68bba095f..6e7e8af1f4f1d9d5c599d9c47269165a0e8df8c4 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -762,7 +762,7 @@ pub(crate) struct Block {
+ 
+ /// Minimum size of a non-coherent imported block that tracks live sub-ranges for unbound
+ /// coherence maintenance (small per-buffer imports keep whole-block tracking with zero overhead).
+-const LIVE_RANGE_THRESHOLD: u64 = 32 << 20;
++const LIVE_RANGE_THRESHOLD: u64 = 8 << 20;
+ 
+ /// Merge adjacent live spans separated by up to 4 MiB so ARM Mali dma-buf cache syncs avoid
+ /// per-range kernel overhead from dozens of tiny non-contiguous vkMappedMemoryRange entries.

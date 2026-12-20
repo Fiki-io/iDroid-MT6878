@@ -107,3 +107,4 @@ Runtime-log-plane-layout-refusals-and-large-non-cohe.patch
 Runtime-bind-non-attachment-Mali-dma-buf-textures-in.patch
 Runtime-flush-only-live-ranges-of-large-non-coherent.patch
 Runtime-coalesce-live-ranges-and-log-coherence-peak.patch
+Runtime-track-8-MiB-imports-and-pinpoint-16-MiB-cohe.patch

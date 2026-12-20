@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sun, 20 Dec 2026 12:42:08 +0700
+Subject: [PATCH] Android: lower AHB BAR2 headroom threshold to 1024 MiB
+
+With 1536 MiB headroom (2560 MiB total required for 1 GiB BAR2), the
+8 GB MT6878 device fell back to memfd at 2404 MiB available despite
+keeping ~1.09 GB free with zero jetsam kills when BAR2 was active on
+b91dabf. Lowering headroom to 1024 MiB (2048 MiB total) keeps AHB BAR2
+zero-copy enabled reliably.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/os/linux/vm.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+index dd66a01e475eb5d0ae9ab912092a3823c4b12ba2..1f98faf1ca249dbf176aac0956a01c812dd4921a 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+@@ -647,7 +647,7 @@ fn try_alloc_ahb_region(len: u64, tail: u64) -> Option<RegionMemory> {
+     const AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN: u64 = 0x3;
+     const AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN: u64 = 0x3 << 4;
+     const AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER: u64 = 1 << 24;
+-    const MIN_HEADROOM_MIB: u64 = 1536;
++    const MIN_HEADROOM_MIB: u64 = 1024;
+ 
+     if std::env::var_os("IDROID_NO_AHB_REGION").is_some() {
+         return None;

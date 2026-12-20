@@ -71,6 +71,9 @@ final class LogShare {
             String ahb = lastLineOr(gpuTail, gpuHead, "ahb-region:");
             String disp = lastLineOr(gpuTail, gpuHead, "gpu-host: the display:");
             String hint = lastLineOr(gpuTail, gpuHead, "the frame hint:");
+            String blkHeap = lastLineOr(gpuTail, gpuHead, "peak-block: src=heap");
+            String blkRead = lastLineOr(gpuTail, gpuHead, "peak-block: src=read");
+            String blkBuf = lastLineOr(gpuTail, gpuHead, "peak-block: src=buf");
             String blk = lastLineOr(gpuTail, gpuHead, "16m-block:");
             String pass = lastLineOr(gpuTail, gpuHead, "passes over ");
             String flush = lastLineOr(gpuTail, gpuHead, "large-flush:");
@@ -86,7 +89,11 @@ final class LogShare {
             if (ahb != null) out.append("BAR2: ").append(trimPrefix(ahb, "ahb-region:")).append('\n');
             if (disp != null) out.append("Display: ").append(trimPrefix(disp, "the display:")).append('\n');
             if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');
-            if (blk != null) out.append("BAR2-block: ").append(trimPrefix(blk, "16m-block:")).append('\n');
+            if (blkHeap != null) out.append("BlkHeap: ").append(trimPrefix(blkHeap, "peak-block:")).append('\n');
+            if (blkRead != null) out.append("BlkRead: ").append(trimPrefix(blkRead, "peak-block:")).append('\n');
+            if (blkBuf != null) out.append("BlkBuf: ").append(trimPrefix(blkBuf, "peak-block:")).append('\n');
+            if (blkHeap == null && blkRead == null && blkBuf == null && blk != null)
+                out.append("BAR2-block: ").append(trimPrefix(blk, "16m-block:")).append('\n');
             if (pass != null) out.append("Pass: ").append(trimPrefix(pass, "passes over ")).append('\n');
             if (peakFlush != null) out.append("PeakFlush: ").append(trimPrefix(peakFlush, "peak-flush:")).append('\n');
             else if (flush != null) out.append("FlushLog: ").append(trimPrefix(flush, "large-flush:")).append('\n');
