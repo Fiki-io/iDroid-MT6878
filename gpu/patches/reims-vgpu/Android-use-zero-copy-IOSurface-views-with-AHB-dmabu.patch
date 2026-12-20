@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sun, 20 Dec 2026 14:23:13 +0700
+Subject: [PATCH] Android: use zero-copy IOSurface views with AHB dmabuf
+
+On MT6878 (c543029), SurfImp and SurfAlias resolved every IOSurface
+view into one 256 MiB AHB /dmabuf (refusedNoImport=0), yet
+STAGED_SURFACE_COPIES=true and SURFACE_VIEWS=false in platform/rt.rs
+still forced CachePages::Copied: 3162 CPU memcpy fills (5.8 GB /
+2.22 s), 240 downloads (311 MB / 0.20 s), and two 16 MiB Shared pool
+Spares buffers causing 72.5 GB (4.18 s) of cache flushes per 60s.
+
+Track HAS_EXTERNAL_DMABUF in os/linux/vm.rs and skip unviewed/staged
+surface mode on Android when an external AHB /dmabuf range is active
+so IOSurface caches read and write directly via the shared dma-buf.
+Fallback Android devices without SurfAHB keep staged copies unchanged.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/reims-vgpu-vulkan/src/os.rs          |  4 +++-
+ crates/reims-vgpu-vulkan/src/os/linux.rs    |  4 +++-
+ crates/reims-vgpu-vulkan/src/os/linux/vm.rs |  9 +++++++++
+ crates/reims-vgpu/src/graphics.rs           | 16 ++++++++++++++--
+ 4 files changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index fad949ac45d090915db6471934136302225c648d..d01c84618b988e510e65f7ca546867ed07aadaaa 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -59,7 +59,9 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
+ /// backing table, so a device that takes no pointer to it imports dma-bufs of its pages, on Linux
+ /// (`os/linux/vm.rs`).
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+-pub use host_os::{RegionMemory, region_dmabuf_of, register_dmabuf_range};
++pub use host_os::{
++    RegionMemory, has_external_dmabuf_range, region_dmabuf_of, register_dmabuf_range,
++};
+ #[cfg(test)]
+ pub(crate) use host_os::allocate_aliasable;
+ /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 88650cbde47d48980b61d1509ce0dd8e60bf5de4..1952654263e463ab1d6a778dcc884eb24b9a15a1 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -38,7 +38,9 @@ pub(crate) use import::{learn_dma_buf_granule, views_need_files, views_past_one_
+ pub use lease::{GuestMemoryLease, lease_guest_memory};
+ pub(crate) use thread_times::{keep_thread_name, thread_times};
+ pub use threads::LinuxThreads;
+-pub use vm::{LinuxVm, RegionMemory, region_dmabuf_of, register_dmabuf_range};
++pub use vm::{
++    LinuxVm, RegionMemory, has_external_dmabuf_range, region_dmabuf_of, register_dmabuf_range,
++};
+ 
+ #[cfg(test)]
+ pub(crate) use vm::allocate_aliasable;
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+index 2f07f2e717cb4b8a3edab5499ec03d3ced6f648c..e3f3792407620f322a7c78122f77e9f1b06b7c88 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+@@ -601,6 +601,14 @@ fn fd_identity(fd: libc::c_int) -> (u64, u64) {
+ }
+ 
+ static REGION_DMABUFS: std::sync::Mutex<Vec<RegionDmaBuf>> = std::sync::Mutex::new(Vec::new());
++static HAS_EXTERNAL_DMABUF: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++/// Returns `true` once [`register_dmabuf_range`] has registered an external `AHardwareBuffer`
++/// `/dmabuf` range (such as `idroid-surfaces`).
++pub fn has_external_dmabuf_range() -> bool {
++    HAS_EXTERNAL_DMABUF.load(std::sync::atomic::Ordering::Acquire)
++}
+ 
+ /// Registers an externally-allocated `AHardwareBuffer` `/dmabuf` range (such as `idroid-surfaces`)
+ /// so `no_copy` buffers and heaps inside `[base, base + len)` (or view aliases mapped from the
+@@ -631,6 +639,7 @@ pub fn register_dmabuf_range(base: u64, len: u64, fd: libc::c_int) -> bool {
+         ino,
+         fd: owned,
+     });
++    HAS_EXTERNAL_DMABUF.store(true, std::sync::atomic::Ordering::Release);
+     eprintln!(
+         "reims-vgpu: ahb-region: registered external dma-buf {} MiB at {:#x} (ino={ino})",
+         len >> 20,
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 56cda1d1360742cad94f1854b7f517c72789569d..4af9de49fa1988fbf60435b2e88876f3dd19a8ed 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -1304,9 +1304,21 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             if let Some(imports) = view_imports {
+                 decoder.set_view_imports(imports);
+             }
++            // On Android with an externally-registered AHB /dmabuf backing idroid-surfaces,
++            // every IOSurface view shares that single Vulkan allocation, so direct GPU views
++            // replace staged CPU memcpy fills and 16 MiB pool-buffer coherence storms.
++            #[cfg(target_os = "android")]
++            let ahb_surfaces = reims_vgpu_vulkan::os::has_external_dmabuf_range();
++            #[cfg(not(target_os = "android"))]
++            let ahb_surfaces = false;
++            if ahb_surfaces && (!P::SURFACE_VIEWS || P::STAGED_SURFACE_COPIES) {
++                eprintln!(
++                    "reims-vgpu: ahb-region: enabling zero-copy IOSurface views (staged copies off)"
++                );
++            }
+             // One that keeps no view of an IOSurface's pages has its surfaces take device caches
+             // whose copies move their bytes (`decode::surface_pages`, "Surfaces with no views").
+-            if !P::SURFACE_VIEWS {
++            if !P::SURFACE_VIEWS && !ahb_surfaces {
+                 decoder.set_surfaces_unviewed();
+             }
+             // A platform of the per-shape form has each texture over a device cache be a view of
+@@ -1352,7 +1364,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             let reset_gate: Arc<RwLock<()>> = Arc::default();
+             // A platform whose imports of the host's memory cost each submission stages the
+             // caches' copies through the host's CPU (`ApiPlatform::STAGED_SURFACE_COPIES`).
+-            if P::STAGED_SURFACE_COPIES {
++            if P::STAGED_SURFACE_COPIES && !ahb_surfaces {
+                 decoder.set_staged_surface_copies();
+             }
+             // Every device cache fits one budget together, on any GPU (`decode::surface_cache`,

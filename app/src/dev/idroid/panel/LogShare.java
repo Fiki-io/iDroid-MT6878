@@ -71,6 +71,7 @@ final class LogShare {
             String ahb = lastLineOr(gpuTail, gpuHead, "imported range (1024 MiB)");
             String surfImp = lastLineOr(gpuTail, gpuHead, "imported range (256 MiB)");
             String surfAlias = lastLineOr(gpuTail, gpuHead, "alias hit for IOSurface");
+            String surfZc = lastLineOr(gpuTail, gpuHead, "enabling zero-copy IOSurface views");
             String surfAhb = lastLineOr(gpuTail, gpuHead, "surf-ram: AHB");
             String disp = lastLineOr(gpuTail, gpuHead, "gpu-host: the display:");
             String hint = lastLineOr(gpuTail, gpuHead, "the frame hint:");
@@ -91,11 +92,13 @@ final class LogShare {
             if (planeRef == 0 && !gpuHead.equals(gpuTail)) {
                 planeRef = countOccurrences(gpuHead, "plane-layout refused:");
             }
+            String planeWhy = lastLineOr(gpuTail, gpuHead, "plane-layout refused:");
 
             if (ahb != null) out.append("BAR2: ").append(trimPrefix(ahb, "ahb-region:")).append('\n');
             if (surfAhb != null) out.append("SurfAHB: ").append(trimPrefix(surfAhb, "surf-ram:")).append('\n');
             if (surfImp != null) out.append("SurfImp: ").append(trimPrefix(surfImp, "ahb-region:")).append('\n');
             if (surfAlias != null) out.append("SurfAlias: ").append(trimPrefix(surfAlias, "ahb-region:")).append('\n');
+            if (surfZc != null) out.append("SurfZC: ").append(trimPrefix(surfZc, "ahb-region:")).append('\n');
             if (disp != null) out.append("Display: ").append(trimPrefix(disp, "the display:")).append('\n');
             if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');
             if (blkHeap != null) out.append("BlkHeap: ").append(trimPrefix(blkHeap, "peak-block:")).append('\n');
@@ -113,6 +116,7 @@ final class LogShare {
             if (peakSettle != null) out.append("PeakSettle: ").append(trimPrefix(peakSettle, "peak-settle:")).append('\n');
             else if (settle != null) out.append("SettleLog: ").append(trimPrefix(settle, "large-settle:")).append('\n');
             out.append("PlaneRefused: ").append(planeRef).append('\n');
+            if (planeWhy != null) out.append("PlaneWhy: ").append(trimPrefix(planeWhy, "plane-layout refused:")).append('\n');
 
             if (counts != null) {
                 long fBytes = metric(counts, "rt-shared-flushed-bytes");
