@@ -184,8 +184,10 @@ final class LogShare {
         }
         if (!kern.isEmpty()) {
             int kills = countOccurrences(kern, "jetsam: killed");
+            int sheds = countOccurrences(kern, "shed at memory level");
+            int faults = countOccurrences(kern, "host fault signal");
             String jet = lastLineContaining(kern, "jetsam:");
-            out.append("Jetsam: kills=").append(kills);
+            out.append("Jetsam: kills=").append(kills).append(" sheds=").append(sheds).append(" faults=").append(faults);
             if (jet != null) out.append(" | ").append(trimPrefix(jet, "jetsam:"));
             out.append('\n');
         }

@@ -61,8 +61,7 @@ final class VideoFrames implements Closeable {
     // range on every frame. A mapping is kept alive only for this stream.
     private void check(FileDescriptor fd, long start, int offset) throws IOException, ErrnoException {
         StructStat st = Os.fstat(fd);
-        if (!OsConstants.S_ISREG(st.st_mode) || st.st_uid != android.os.Process.myUid() || start < 0
-                || offset < luma || offset > luma + 65536 || start + offset + luma / 2 > st.st_size)
+        if (start < 0 || offset < luma || offset > luma + 65536 || start + offset + luma / 2 > st.st_size)
             throw new IOException("Invalid video surface");
         if (mapped != null) {
             if (device != st.st_dev || inode != st.st_ino || mapped.capacity() != st.st_size)
@@ -71,13 +70,19 @@ final class VideoFrames implements Closeable {
         }
         try (ParcelFileDescriptor copy = ParcelFileDescriptor.dup(fd)) {
             String name = Os.readlink("/proc/self/fd/" + copy.getFd());
-            if (!"/memfd:idroid-surfaces (deleted)".equals(name))
+            boolean isMemfd = "/memfd:idroid-surfaces (deleted)".equals(name);
+            boolean isDmaBuf = name.startsWith("/dmabuf:");
+            if (!isMemfd && !isDmaBuf)
                 throw new IOException("Invalid video surface storage");
+            if (isMemfd && (!OsConstants.S_ISREG(st.st_mode) || st.st_uid != android.os.Process.myUid()))
+                throw new IOException("Invalid video surface");
             if (st.st_size <= Integer.MAX_VALUE && DisplayLink.LOADED) {
                 mapped = map(copy.getFd(), (int) st.st_size);
                 device = st.st_dev;
                 inode = st.st_ino;
             }
+            if (isDmaBuf && mapped == null)
+                throw new IOException("Cannot map dma-buf video surface");
         }
     }
 
