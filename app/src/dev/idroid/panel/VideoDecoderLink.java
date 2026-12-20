@@ -215,9 +215,9 @@ final class VideoDecoderLink implements Closeable {
         boolean avc = supports(MediaFormat.MIMETYPE_VIDEO_AVC, false);
         boolean main = Build.VERSION.SDK_INT >= 33 && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, false);
         int mask = AvcProtocol.admission(avc, main, main && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, true));
-        if ((mask & (AvcProtocol.AVC | AvcProtocol.HEVC)) != 0)
-            mask |= AvcProtocol.SURFACES;
         if (mac) {
+            if ((mask & (AvcProtocol.AVC | AvcProtocol.HEVC)) != 0)
+                mask |= AvcProtocol.SURFACES;
             if ((mask & AvcProtocol.HEVC) != 0) mask |= AvcProtocol.AERIAL;
             if (supports(MediaFormat.MIMETYPE_VIDEO_VP9, false)) mask |= AvcProtocol.VP9;
             if (supports(MediaFormat.MIMETYPE_VIDEO_AV1, false)) mask |= AvcProtocol.AV1;
@@ -467,7 +467,7 @@ final class VideoDecoderLink implements Closeable {
             // MediaCodec may allocate its output buffers at the first IDR.
             // In decode order there is no later input to wake a slow first-picture reader.
             // 息屏调度曾让按解码顺序输出的 AVC 超过 250 ms。上限留在客体 4 秒超时之内。
-            boolean pipeline = stream.hevc && !decodeOrder && !eos;
+            boolean pipeline = mac && stream.hevc && !decodeOrder && !eos;
             long waitMs = decodeOrder ? 1000 : stream.submitted() == 1 ? 250 : 18;
             long start = SystemClock.elapsedRealtime();
             deadline = start + (eos ? 3000 : waitMs);

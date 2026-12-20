@@ -14,6 +14,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -237,6 +238,52 @@ plain_forms::CodeRanges g_jit_rwx_ranges;
 Lock g_ranges_lock;
 std::atomic<uint64_t> g_jit_patched{0};
 std::atomic<uint64_t> g_jit_wfail{0};
+std::atomic<uint64_t> g_cc_traps{0};
+std::atomic<uint64_t> g_cc_patched{0};
+std::atomic<uint64_t> g_cc_wfail{0};
+constexpr uint64_t kCoreCryptoPatchAfter = 30000;
+
+bool corecrypto_patch_allowed() {
+  static const bool enabled = []() {
+    const char* e = getenv("IDROID_NO_CC_PATCH");
+    return !(e && e[0] == '1');
+  }();
+  if (!enabled) return false;
+  const char* base = exe_base();
+  return strcmp(base, "launchd") != 0 && strcmp(base, "?") != 0;
+}
+
+bool rewrite_corecrypto_word(uint64_t pc, uint32_t insn, uint32_t plain) {
+  if ((pc & 3) || !plain || !loader::in_pacga_keep(pc)) return false;
+  if (!corecrypto_patch_allowed()) return false;
+  const uint64_t seen = g_cc_traps.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (seen < kCoreCryptoPatchAfter) return false;
+  uint64_t patched = 0, wfail = 0;
+  bool ok = false;
+  {
+    Hold hold(g_ranges_lock);
+    const uint32_t cur = __atomic_load_n(reinterpret_cast<const uint32_t*>(pc), __ATOMIC_ACQUIRE);
+    if (cur == plain) return true;
+    if (cur != insn) return false;
+    // cache_kept = false so exec() discards private COW pages modified in libcorecrypto.dylib.
+    if (vm::write_code(pc, &plain, 4, false)) {
+      patched = g_cc_patched.fetch_add(1, std::memory_order_relaxed) + 1;
+      ok = true;
+    } else {
+      wfail = g_cc_wfail.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+  }
+  if (ok && (patched == 1 || patched == 100 || patched == 500 || patched == 1000 || (patched % 5000) == 0)) {
+    logf("ikernel: cc-paca: exe=%s patched=%llu wfail=%llu pc=%#llx",
+         exe_base(), (unsigned long long)patched, (unsigned long long)g_cc_wfail.load(std::memory_order_relaxed),
+         (unsigned long long)pc);
+  } else if (!ok && wfail && (wfail == 1 || wfail == 100)) {
+    logf("ikernel: cc-paca: exe=%s patched=%llu wfail=%llu pc=%#llx",
+         exe_base(), (unsigned long long)g_cc_patched.load(std::memory_order_relaxed),
+         (unsigned long long)wfail, (unsigned long long)pc);
+  }
+  return ok;
+}
 
 void log_jit_stats(uint64_t patched, uint64_t wfail, int err, uint64_t pc) {
   logf("ikernel: jit-paca: exe=%s patched=%llu wfail=%llu err=%d pc=%#llx",
@@ -559,6 +606,9 @@ void forget_all() {
   g_ranges.count = 0;
   g_jit_ranges.count = 0;
   g_jit_rwx_ranges.count = 0;
+  g_cc_traps.store(0, std::memory_order_relaxed);
+  g_cc_patched.store(0, std::memory_order_relaxed);
+  g_cc_wfail.store(0, std::memory_order_relaxed);
 }
 
 bool emulate(ucontext_t* uc) {
@@ -595,7 +645,8 @@ bool emulate(ucontext_t* uc) {
   const uint32_t plain = plain_forms::plain_form(insn, lacks());
   const bool has_plain = plain != 0;
   if (has_plain && (rewrite_page(m.pc, &paca_why, &ranges_n) ||
-                    rewrite_jit_word(m.pc, insn, plain, &paca_why))) return true;
+                    rewrite_jit_word(m.pc, insn, plain, &paca_why) ||
+                    rewrite_corecrypto_word(m.pc, insn, plain))) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u) {
     const uint64_t site = m.pc;
     if (!jscvt(m, insn)) return false;

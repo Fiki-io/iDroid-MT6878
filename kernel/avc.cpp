@@ -119,9 +119,11 @@ struct Api {
     RESOLVE(CVPixelBufferGetBytesPerRowOfPlane);
     RESOLVE(CVPixelBufferGetHeightOfPlane);
     RESOLVE(CVPixelBufferUnlockBaseAddress);
-    CVPixelBufferGetIOSurface = symbol<decltype(CVPixelBufferGetIOSurface)>("CVPixelBufferGetIOSurface");
-    IOSurfaceGetID = symbol<decltype(IOSurfaceGetID)>("IOSurfaceGetID");
-    ioctl = symbol<decltype(ioctl)>("ioctl");
+    if (active.mac) {
+      CVPixelBufferGetIOSurface = symbol<decltype(CVPixelBufferGetIOSurface)>("CVPixelBufferGetIOSurface");
+      IOSurfaceGetID = symbol<decltype(IOSurfaceGetID)>("IOSurfaceGetID");
+      ioctl = symbol<decltype(ioctl)>("ioctl");
+    }
 #undef RESOLVE
     return true;
   }
@@ -278,7 +280,7 @@ struct Video {
     bool aerial = codec == kHevc && active.aerial;
     unsigned magic = aerial ? 0x49485632 : codec == kHevc ? 0x49485631 : codec == kVp9 ? 0x49565039
                      : codec == kAv1 ? 0x49414f31 : 0x49415631;
-    surfaces = api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
+    surfaces = active.mac && api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
     if (surfaces) magic |= 0x80000000u;
     if (!put(magic) || !put(width) || !put(height)) return false;
     if (aerial && (!put(active.panel_width) || !put(active.panel_height))) return false;
