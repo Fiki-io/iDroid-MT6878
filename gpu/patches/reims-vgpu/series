@@ -60,3 +60,4 @@ Android-reuse-BAR2-dma-buf-block-for-heaps-over-host.patch
 Android-raise-compile-pool-MAX_THREADS-to-5.patch
 heap-register-live-ranges-on-large-non-coherent-impo.patch
 Android-lower-AHB-BAR2-headroom-threshold-to-1024-Mi.patch
+Android-register-external-AHB-dma-buf-ranges-for-zer.patch

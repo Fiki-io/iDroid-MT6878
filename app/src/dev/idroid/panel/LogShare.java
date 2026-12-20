@@ -69,6 +69,7 @@ final class LogShare {
             out.append("GPU: gpu-host.log kosong / belum ada\n");
         } else {
             String ahb = lastLineOr(gpuTail, gpuHead, "ahb-region:");
+            String surfAhb = lastLineOr(gpuTail, gpuHead, "surf-ram: AHB");
             String disp = lastLineOr(gpuTail, gpuHead, "gpu-host: the display:");
             String hint = lastLineOr(gpuTail, gpuHead, "the frame hint:");
             String blkHeap = lastLineOr(gpuTail, gpuHead, "peak-block: src=heap");
@@ -90,6 +91,7 @@ final class LogShare {
             }
 
             if (ahb != null) out.append("BAR2: ").append(trimPrefix(ahb, "ahb-region:")).append('\n');
+            if (surfAhb != null) out.append("SurfAHB: ").append(trimPrefix(surfAhb, "surf-ram:")).append('\n');
             if (disp != null) out.append("Display: ").append(trimPrefix(disp, "the display:")).append('\n');
             if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');
             if (blkHeap != null) out.append("BlkHeap: ").append(trimPrefix(blkHeap, "peak-block:")).append('\n');

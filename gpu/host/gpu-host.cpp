@@ -793,20 +793,112 @@ class Host {
     if (surface_ram_bytes) {
       // The surfaces' memory: a file ikernel's processes map their surfaces from, all of it
       // mapped here for the device, for as long as the process lives.
-      ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
+      // On Android with AHB dma-buf support, back surface RAM with a right-sized AHardwareBuffer
+      // /dmabuf (default 256 MiB, vs ~101 MiB high-water / ~59 MiB peak live observed on MT6878) so
+      // IOSurfaces share zero-copy with Mali without reserving another 1 GiB eagerly.
       void* at = MAP_FAILED;
-      if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
-        at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
+      if (!getenv("IDROID_NO_AHB_SURFACES") && surface_ram_bytes >= (64ull << 20)) {
+        uint64_t ahb_mib = 256;
+        if (const char* env = getenv("IDROID_AHB_SURFACE_MIB")) {
+          const unsigned long long parsed = strtoull(env, nullptr, 0);
+          if (parsed >= 64 && parsed <= 512) ahb_mib = parsed;
+        }
+        if (ahb_mib > (surface_ram_bytes >> 20)) ahb_mib = surface_ram_bytes >> 20;
+        const uint64_t ahb_bytes = ahb_mib << 20;
+        const long long avail_before = host_mem_avail_mib();
+        if (avail_before < 0 || avail_before >= static_cast<long long>(ahb_mib + 1024)) {
+          struct NativeHandle {
+            int version;
+            int numFds;
+            int numInts;
+            int data[1];
+          };
+          using GetNativeHandleFn = const NativeHandle* (*)(const AHardwareBuffer*);
+          auto get_nh =
+              reinterpret_cast<GetNativeHandleFn>(dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle"));
+          if (get_nh) {
+            AHardwareBuffer_Desc d = {};
+            d.width = static_cast<uint32_t>(ahb_bytes);
+            d.height = 1;
+            d.layers = 1;
+            d.format = AHARDWAREBUFFER_FORMAT_BLOB;
+            d.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
+                      AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+                      AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+            AHardwareBuffer* buf = nullptr;
+            const int arc = AHardwareBuffer_allocate(&d, &buf);
+            if (arc == 0 && buf) {
+              const NativeHandle* nh = get_nh(buf);
+              int dma_fd = -1;
+              if (nh && nh->numFds > 0) {
+                for (int fi = 0; fi < nh->numFds && fi < 8; ++fi) {
+                  const int fd = nh->data[fi];
+                  struct stat st = {};
+                  if (fd < 0 || fstat(fd, &st) != 0 ||
+                      static_cast<uint64_t>(st.st_size) < ahb_bytes)
+                    continue;
+                  char target[256] = {};
+                  char linkpath[64] = {};
+                  snprintf(linkpath, sizeof(linkpath), "/proc/self/fd/%d", fd);
+                  const ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
+                  if (n > 0) {
+                    target[n] = '\0';
+                    if (strstr(target, "dmabuf") != nullptr) {
+                      dma_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+                      break;
+                    }
+                  }
+                }
+              }
+              void* mapped = MAP_FAILED;
+              if (dma_fd >= 0) {
+                mapped = mmap(nullptr, ahb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
+              }
+              if (mapped != MAP_FAILED &&
+                  rvg_android_register_dmabuf_range(reinterpret_cast<uint64_t>(mapped),
+                                                    ahb_bytes, dma_fd) == 1) {
+                static AHardwareBuffer* s_ram_ahb = nullptr;
+                s_ram_ahb = buf;
+                (void)s_ram_ahb;
+                ram_fd_ = dma_fd;
+                at = mapped;
+                ram_size_ = ahb_bytes;
+                ram_range.physical_address = kSurfaceRamBase;
+                ram_range.physical_length = ahb_bytes;
+                ram_range.host_address = at;
+                say("surf-ram: AHB /dmabuf %llu MiB (avail %lld -> %lld MiB)",
+                    static_cast<unsigned long long>(ahb_mib), avail_before, host_mem_avail_mib());
+              } else {
+                if (mapped != MAP_FAILED) munmap(mapped, ahb_bytes);
+                if (dma_fd >= 0) close(dma_fd);
+                AHardwareBuffer_release(buf);
+                say("surf-ram: AHB /dmabuf setup failed, falling back to memfd");
+              }
+            } else {
+              say("surf-ram: AHB alloc %llu MiB failed (rc=%d), falling back to memfd",
+                  static_cast<unsigned long long>(ahb_mib), arc);
+            }
+          }
+        } else {
+          say("surf-ram: skipping AHB (%lld MiB avail < %llu MiB needed), falling back to memfd",
+              avail_before, static_cast<unsigned long long>(ahb_mib + 1024));
+        }
+      }
       if (at == MAP_FAILED) {
-        say("no surface RAM of %llu MiB (%s): surfaces are copied", (unsigned long long)(surface_ram_bytes >> 20),
-            strerror(errno));
-        if (ram_fd_ >= 0) close(ram_fd_);
-        ram_fd_ = -1;
-      } else {
-        ram_size_ = surface_ram_bytes;
-        ram_range.physical_address = kSurfaceRamBase;
-        ram_range.physical_length = surface_ram_bytes;
-        ram_range.host_address = at;
+        ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
+        if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
+          at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
+        if (at == MAP_FAILED) {
+          say("no surface RAM of %llu MiB (%s): surfaces are copied", (unsigned long long)(surface_ram_bytes >> 20),
+              strerror(errno));
+          if (ram_fd_ >= 0) close(ram_fd_);
+          ram_fd_ = -1;
+        } else {
+          ram_size_ = surface_ram_bytes;
+          ram_range.physical_address = kSurfaceRamBase;
+          ram_range.physical_length = surface_ram_bytes;
+          ram_range.host_address = at;
+        }
       }
     }
     RvgGraphicsCallbacks cb = {};

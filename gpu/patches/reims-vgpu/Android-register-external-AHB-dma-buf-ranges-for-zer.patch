@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Sun, 20 Dec 2026 13:30:38 +0700
+Subject: [PATCH] Android: register external AHB dma-buf ranges for zero-copy
+ reuse
+
+Add rvg_android_register_dmabuf_range so gpu-host can register an
+AHardwareBuffer /dmabuf backing idroid-surfaces alongside BAR2
+RegionMemory. Track failed dma-buf bases per range in
+ensure_region_dmabuf so both ranges import independently into
+KnownBlocks and share zero-copy with ARM Mali.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |  5 +++
+ crates/reims-vgpu-c/src/window.rs             | 22 ++++++++++
+ crates/reims-vgpu-vulkan/src/os.rs            |  2 +-
+ crates/reims-vgpu-vulkan/src/os/linux.rs      |  2 +-
+ crates/reims-vgpu-vulkan/src/os/linux/vm.rs   | 33 +++++++++++++++
+ .../src/rt_platform/buffer.rs                 | 40 +++++++++++++------
+ crates/reims-vgpu/src/lib.rs                  |  4 ++
+ 7 files changed, 93 insertions(+), 15 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 3d52d34f09f116afa4a9e452d2c4045f94aeb423..c486a56ae2f5683babde5a3040f9bba3639fdbbb 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -850,6 +850,11 @@ const char *rvg_status_message(RvgStatus status);
+ // `a_native_window` is NULL or a live ANativeWindow.
+ void rvg_android_set_native_window(void *a_native_window);
+ 
++/* On Android, register an externally-allocated AHardwareBuffer dma-buf backing [base, base + len)
++ * (such as idroid-surfaces) for zero-copy Vulkan dma-buf import. Duplicates fd. Returns 1 on
++ * success, 0 on failure or non-Android. */
++int rvg_android_register_dmabuf_range(uint64_t base, uint64_t len, int fd);
++
+ /* Switch the active Android display to a live ANativeWindow of the same size.
+  * Call outside the render thread. True means the old swapchain and Vulkan surface
+  * have been destroyed and the old reader may be deleted. Keep the new reader
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index 53ba7dacd00bbb335deb5aacff1912650331223e..0a1dfcd0483b6714f49e2c5c42e65b8b69de9698 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -397,6 +397,28 @@ pub unsafe extern "C" fn rvg_android_set_native_window(a_native_window: *mut c_v
+     })
+ }
+ 
++/// On Android, registers an externally-allocated `AHardwareBuffer` `/dmabuf` backing `[base,
++/// base + len)` (for example `idroid-surfaces`) so `reims-vgpu` imports it zero-copy via Vulkan
++/// dma-buf. Duplicates `fd`. Returns 1 on success, 0 on failure or non-Android.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_android_register_dmabuf_range(base: u64, len: u64, fd: i32) -> i32 {
++    ffi::export(|| {
++        #[cfg(target_os = "android")]
++        {
++            if reims_vgpu::register_android_dmabuf_range(base, len, fd) {
++                1
++            } else {
++                0
++            }
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            let _ = (base, len, fd);
++            0
++        }
++    })
++}
++
+ /// Replaces the active Android display's native window on its render thread. A true
+ /// result means the old swapchain and Vulkan surface are gone. The host keeps the
+ /// new reader alive while in use. On other hosts or without an active display,
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index f3494f805fad7f4195a0428398a48bf1b4dea7a1..fad949ac45d090915db6471934136302225c648d 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -59,7 +59,7 @@ pub use compile_helper::{GuestRamHeld, hold_guest_ram};
+ /// backing table, so a device that takes no pointer to it imports dma-bufs of its pages, on Linux
+ /// (`os/linux/vm.rs`).
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+-pub use host_os::{RegionMemory, region_dmabuf_of};
++pub use host_os::{RegionMemory, region_dmabuf_of, register_dmabuf_range};
+ #[cfg(test)]
+ pub(crate) use host_os::allocate_aliasable;
+ /// The calling thread keeps its whole name for the pacing line, which Linux cuts at 15 bytes
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 9b0b969ab34d87913a456129fd163360bc5bdc11..88650cbde47d48980b61d1509ce0dd8e60bf5de4 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -38,7 +38,7 @@ pub(crate) use import::{learn_dma_buf_granule, views_need_files, views_past_one_
+ pub use lease::{GuestMemoryLease, lease_guest_memory};
+ pub(crate) use thread_times::{keep_thread_name, thread_times};
+ pub use threads::LinuxThreads;
+-pub use vm::{LinuxVm, RegionMemory, region_dmabuf_of};
++pub use vm::{LinuxVm, RegionMemory, region_dmabuf_of, register_dmabuf_range};
+ 
+ #[cfg(test)]
+ pub(crate) use vm::allocate_aliasable;
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+index 1f98faf1ca249dbf176aac0956a01c812dd4921a..50d95732cbac816d7d210a40da0bf5ab3abcda17 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+@@ -591,6 +591,39 @@ struct RegionDmaBuf {
+ 
+ static REGION_DMABUFS: std::sync::Mutex<Vec<RegionDmaBuf>> = std::sync::Mutex::new(Vec::new());
+ 
++/// Registers an externally-allocated `AHardwareBuffer` `/dmabuf` range (such as `idroid-surfaces`)
++/// so `no_copy` buffers and heaps inside `[base, base + len)` reuse one zero-copy Vulkan dma-buf
++/// import via [`region_dmabuf_of`]. Duplicates `fd`; returns `false` on invalid args or error.
++pub fn register_dmabuf_range(base: u64, len: u64, fd: libc::c_int) -> bool {
++    if base == 0 || len == 0 || fd < 0 {
++        return false;
++    }
++    let Some(end) = base.checked_add(len) else {
++        return false;
++    };
++    // SAFETY: duplicating caller's live descriptor into an OwnedFd.
++    let dup_raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
++    if dup_raw < 0 {
++        return false;
++    }
++    let owned = unsafe { OwnedFd::from_raw_fd(dup_raw) };
++    let Ok(mut list) = REGION_DMABUFS.lock() else {
++        return false;
++    };
++    list.retain(|entry| entry.base >= end || entry.base.saturating_add(entry.len) <= base);
++    list.push(RegionDmaBuf {
++        base,
++        len,
++        fd: owned,
++    });
++    eprintln!(
++        "reims-vgpu: ahb-region: registered external dma-buf {} MiB at {:#x}",
++        len >> 20,
++        base
++    );
++    true
++}
++
+ /// If `[addr, addr + len)` lies entirely within a live BAR2 `RegionMemory` backed by an
+ /// `AHardwareBuffer` dma-buf, returns `(region_base, region_dmabuf_len, dup_fd)`.
+ pub fn region_dmabuf_of(addr: u64, len: u64) -> Option<(u64, u64, OwnedFd)> {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index a18a4fab8b550afd6d93da279c3b39ee3b201982..fe1cfe0b98c1f135df296fd6e13b03a1d414d80e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -1867,28 +1867,36 @@ fn range_of(
+     made.map_err(|error| rt_refused_nil(sel, &error))
+ }
+ 
+-/// On ARM64 Android where BAR2 `RegionMemory` is backed by an `AHardwareBuffer` `/dmabuf`, import
+-/// the whole BAR2 dma-buf once into `KnownBlocks` so every no-copy buffer in BAR2 hits the fast
+-/// `KnownBlocks::mapping()` path with zero copies and proper `EscapedImport` coherence tracking.
++/// On ARM64 Android where BAR2 `RegionMemory` or `idroid-surfaces` is backed by an
++/// `AHardwareBuffer` `/dmabuf`, import that dma-buf range once into `KnownBlocks` so every
++/// no-copy buffer and heap in it hits `KnownBlocks::mapping()` with zero copies and proper
++/// `EscapedImport` coherence tracking.
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub(super) fn ensure_region_dmabuf(device: &RtObj<RtDevice>, first: HostPtr, length: u64) {
+-    static FAILED: AtomicBool = AtomicBool::new(false);
++    static FAILED_BASES: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+     static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+-    if FAILED.load(Ordering::Relaxed) {
+-        return;
+-    }
+     let Some((reg_base, reg_len, reg_fd)) =
+         crate::os::region_dmabuf_of(first.addr().to_u64(), length)
+     else {
+         return;
+     };
++    if let Ok(failed) = FAILED_BASES.lock()
++        && failed.contains(&reg_base)
++    {
++        return;
++    }
+     if device.known_blocks().mapping(first, length).is_some() {
+         return;
+     }
+     let Ok(_guard) = INIT.lock() else {
+         return;
+     };
+-    if FAILED.load(Ordering::Relaxed) || device.known_blocks().mapping(first, length).is_some() {
++    if let Ok(failed) = FAILED_BASES.lock()
++        && failed.contains(&reg_base)
++    {
++        return;
++    }
++    if device.known_blocks().mapping(first, length).is_some() {
+         return;
+     }
+     let mapped = device.known_blocks().mapped.clone();
+@@ -1909,16 +1917,22 @@ pub(super) fn ensure_region_dmabuf(device: &RtObj<RtDevice>, first: HostPtr, len
+             }
+             let _ = device.known_blocks().know(block);
+             eprintln!(
+-                "reims-vgpu: ahb-region: imported BAR2 ({} MiB) zero-copy via dma-buf",
+-                reg_len >> 20
++                "reims-vgpu: ahb-region: imported range ({} MiB) at {:#x} zero-copy via dma-buf",
++                reg_len >> 20,
++                reg_base
+             );
+         }
+         Err(err) => {
+-            if !matches!(err, rt::Error::Quiesced) {
+-                FAILED.store(true, Ordering::Relaxed);
++            if !matches!(err, rt::Error::Quiesced)
++                && let Ok(mut failed) = FAILED_BASES.lock()
++                && !failed.contains(&reg_base)
++            {
++                failed.push(reg_base);
+             }
+             eprintln!(
+-                "reims-vgpu: ahb-region: dma-buf import refused ({}): falling back to copies",
++                "reims-vgpu: ahb-region: dma-buf import ({} MiB at {:#x}) refused ({}): falling back to copies",
++                reg_len >> 20,
++                reg_base,
+                 err
+             );
+         }
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 339ebaa3c4545f296ad078f3222f7613a305c973..6ca3728d3fd14dc23e59a8c67ad0e3ca6fd7f945 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -68,6 +68,10 @@ pub use reims_vgpu_window::replace_native_window as replace_android_native_windo
+ /// `rvg_android_set_native_window`.
+ #[cfg(target_os = "android")]
+ pub use reims_vgpu_window::set_native_window as set_android_native_window;
++/// On Android, registers an externally-allocated `AHardwareBuffer` `/dmabuf` range for zero-copy
++/// buffer/heap reuse (`reims_vgpu_vulkan::os::register_dmabuf_range`).
++#[cfg(target_os = "android")]
++pub use reims_vgpu_vulkan::os::register_dmabuf_range as register_android_dmabuf_range;
+ pub use reims_vgpu_window::{
+     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
+     MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
