@@ -84,9 +84,12 @@ final class LogShare {
             String blk = lastLineOr(gpuTail, gpuHead, "16m-block:");
             String pass = lastLineOr(gpuTail, gpuHead, "passes over ");
             String flush = lastLineOr(gpuTail, gpuHead, "large-flush:");
+            String flushSplit = lastLineOr(gpuTail, gpuHead, "coherence-split:");
             String settle = lastLineOr(gpuTail, gpuHead, "large-settle:");
             String peakFlush = lastLineOr(gpuTail, gpuHead, "peak-flush:");
             String peakSettle = lastLineOr(gpuTail, gpuHead, "peak-settle:");
+            String pipesDiag = lastLineOr(gpuTail, gpuHead, "rt-diag pipelines:");
+            String handlersDiag = lastLineOr(gpuTail, gpuHead, "rt-diag completed handlers");
             String counts = lastLineOr(gpuTail, gpuHead, "degradation counts:");
             int planeRef = countOccurrences(gpuTail, "plane-layout refused:");
             if (planeRef == 0 && !gpuHead.equals(gpuTail)) {
@@ -113,16 +116,31 @@ final class LogShare {
             if (pass != null) out.append("Pass: ").append(trimPrefix(pass, "passes over ")).append('\n');
             if (peakFlush != null) out.append("PeakFlush: ").append(trimPrefix(peakFlush, "peak-flush:")).append('\n');
             else if (flush != null) out.append("FlushLog: ").append(trimPrefix(flush, "large-flush:")).append('\n');
+            if (flushSplit != null) out.append("FlushSplit: ").append(trimPrefix(flushSplit, "coherence-split:")).append('\n');
             if (peakSettle != null) out.append("PeakSettle: ").append(trimPrefix(peakSettle, "peak-settle:")).append('\n');
             else if (settle != null) out.append("SettleLog: ").append(trimPrefix(settle, "large-settle:")).append('\n');
+            if (pipesDiag != null) out.append("Pipelines: ").append(trimPrefix(pipesDiag, "rt-diag pipelines:")).append('\n');
+            if (handlersDiag != null) out.append("Handlers: ").append(trimPrefix(handlersDiag, "rt-diag completed handlers")).append('\n');
             out.append("PlaneRefused: ").append(planeRef).append('\n');
             if (planeWhy != null) out.append("PlaneWhy: ").append(trimPrefix(planeWhy, "plane-layout refused:")).append('\n');
 
             if (counts != null) {
                 long fBytes = metric(counts, "rt-shared-flushed-bytes");
                 long fNs = metric(counts, "rt-shared-flush-ns");
+                long fCalls = Math.max(0, metric(counts, "rt-shared-flushes"));
                 long iBytes = metric(counts, "rt-shared-invalidated-bytes");
                 long iNs = metric(counts, "rt-shared-invalidate-ns");
+                long iCalls = Math.max(0, metric(counts, "rt-shared-invalidates"));
+                long fuN = Math.max(0, metric(counts, "rt-first-use-variant-waits"));
+                long fuNs = Math.max(0, metric(counts, "rt-first-use-variant-wait-ns"));
+                long fuMax = Math.max(0, metric(counts, "rt-first-use-variant-wait-max-ns"));
+                long ufN = Math.max(0, metric(counts, "rt-first-use-unfinished-waits"));
+                long ufNs = Math.max(0, metric(counts, "rt-first-use-unfinished-wait-ns"));
+                long ufMax = Math.max(0, metric(counts, "rt-first-use-unfinished-wait-max-ns"));
+                long pcBytes = Math.max(0, metric(counts, "rt-pipeline-cache-bytes-most"));
+                long pcRep = Math.max(0, metric(counts, "rt-pipeline-caches-replaced"));
+                long pcSkipW = Math.max(0, metric(counts, "rt-pipeline-cache-writes-skipped"));
+                long pcSkipL = Math.max(0, metric(counts, "rt-pipeline-cache-looks-skipped"));
                 long overN = Math.max(0, metric(counts, "rt-over-copies"));
                 long overB = Math.max(0, metric(counts, "rt-over-copy-bytes"));
                 long homeMoves = Math.max(0, metric(counts, "rt-home-moves"));
@@ -139,8 +157,14 @@ final class LogShare {
                 long transNs = Math.max(0, metric(counts, "rt-translation-ns"));
 
                 out.append(String.format(Locale.ROOT,
-                        "Coherence: flush=%.1fMB(%.1fms) inv=%.1fMB(%.1fms)\n",
-                        mb(fBytes), ms(fNs), mb(iBytes), ms(iNs)));
+                        "Coherence: flush=%.1fMB(%.1fms,n=%d) inv=%.1fMB(%.1fms,n=%d)\n",
+                        mb(fBytes), ms(fNs), fCalls, mb(iBytes), ms(iNs), iCalls));
+                out.append(String.format(Locale.ROOT,
+                        "FirstUse: var=%d(%.1fms,max=%.1fms) unfin=%d(%.1fms,max=%.1fms)\n",
+                        fuN, ms(fuNs), ms(fuMax), ufN, ms(ufNs), ms(ufMax)));
+                out.append(String.format(Locale.ROOT,
+                        "PipeCache: max=%.1fMB replaced=%d skipW=%d skipL=%d\n",
+                        mb(pcBytes), pcRep, pcSkipW, pcSkipL));
                 out.append(String.format(Locale.ROOT,
                         "TexCopy: %d (%.1fMB) | homeMoves=%d barriers=%d\n",
                         overN, mb(overB), homeMoves, barriers));

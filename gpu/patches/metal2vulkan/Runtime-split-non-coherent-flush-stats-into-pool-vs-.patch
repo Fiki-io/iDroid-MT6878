@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Sun, 20 Dec 2026 15:11:34 +0700
+Subject: [PATCH] Runtime: split non-coherent flush stats into pool vs import
+
+With zero-copy GPU and IOSurface live on MT6878 (3e3a32e), the largest
+remaining overhead is 20.6 GB (1.41 s) of vkFlushMappedMemoryRanges
+with 8.05 ms single-call spikes. Track imported VkDeviceMemory handles
+in a lock-free 16-slot array and emit periodic coherence-split lines
+plus imp_mib on peak-flush so we know whether moving the Shared pool to
+HOST_COHERENT mem_type[0] eliminates that overhead.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 92 +++++++++++++++++++-
+ 1 file changed, 91 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 5160a1bb2bd9541ab0e141ae1a014799cc84d2d2..863da4544281332770f42d4198269bb2726f255f 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -158,6 +158,9 @@ impl Range {
+         if memory.class != MemoryClass::Shared || !needs_coherence || memory.mapping.is_none() {
+             return None;
+         }
++        if memory.own.is_some() {
++            note_import_memory(memory.device_memory());
++        }
+         let base = memory.base();
+         let len = len.min(memory.len.saturating_sub(offset));
+         Range::widened(
+@@ -414,6 +417,46 @@ pub(crate) struct Coherence {
+     flight: Mutex<Vec<Weak<Ranges>>>,
+ }
+ 
++static IMPORT_MEMS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
++
++fn note_import_memory(mem: vk::DeviceMemory) {
++    use ash::vk::Handle as _;
++    use std::sync::atomic::Ordering;
++    let raw = mem.as_raw();
++    if raw == 0 {
++        return;
++    }
++    for slot in &IMPORT_MEMS {
++        let cur = slot.load(Ordering::Relaxed);
++        if cur == raw {
++            return;
++        }
++        if cur == 0 {
++            let _ = slot.compare_exchange(0, raw, Ordering::Relaxed, Ordering::Relaxed);
++            return;
++        }
++    }
++}
++
++fn is_import_memory(mem: vk::DeviceMemory) -> bool {
++    use ash::vk::Handle as _;
++    use std::sync::atomic::Ordering;
++    let raw = mem.as_raw();
++    if raw == 0 {
++        return false;
++    }
++    for slot in &IMPORT_MEMS {
++        let cur = slot.load(Ordering::Relaxed);
++        if cur == raw {
++            return true;
++        }
++        if cur == 0 {
++            break;
++        }
++    }
++    false
++}
++
+ impl Coherence {
+     /// The device's coherence, where its Shared type (`types.shared` of `memory`) lacks
+     /// `VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`; `None` where it has it. `atom` is the device's
+@@ -495,6 +538,52 @@ impl Coherence {
+             (failed, host_time().saturating_sub(called))
+         });
+         let total = bytes(ranges);
++        let mut pool_b: u64 = 0;
++        let mut imp_b: u64 = 0;
++        let mut pool_r: u64 = 0;
++        let mut imp_r: u64 = 0;
++        for r in ranges {
++            if is_import_memory(r.memory) {
++                imp_b = imp_b.saturating_add(r.bytes());
++                imp_r += 1;
++            } else {
++                pool_b = pool_b.saturating_add(r.bytes());
++                pool_r += 1;
++            }
++        }
++        {
++            use std::sync::atomic::{AtomicU64, Ordering};
++            static TOT_POOL_B: AtomicU64 = AtomicU64::new(0);
++            static TOT_IMP_B: AtomicU64 = AtomicU64::new(0);
++            static TOT_POOL_R: AtomicU64 = AtomicU64::new(0);
++            static TOT_IMP_R: AtomicU64 = AtomicU64::new(0);
++            static TOT_MS_POOL: AtomicU64 = AtomicU64::new(0);
++            static TOT_MS_IMP: AtomicU64 = AtomicU64::new(0);
++            static NEXT_LOG: AtomicU64 = AtomicU64::new(512 << 20);
++            let pb = TOT_POOL_B.fetch_add(pool_b, Ordering::Relaxed) + pool_b;
++            let ib = TOT_IMP_B.fetch_add(imp_b, Ordering::Relaxed) + imp_b;
++            let pr = TOT_POOL_R.fetch_add(pool_r, Ordering::Relaxed) + pool_r;
++            let ir = TOT_IMP_R.fetch_add(imp_r, Ordering::Relaxed) + imp_r;
++            let us = nanos / 1000;
++            let (pu, iu) = if pool_b >= imp_b { (us, 0) } else { (0, us) };
++            let tpu = TOT_MS_POOL.fetch_add(pu, Ordering::Relaxed) + pu;
++            let tiu = TOT_MS_IMP.fetch_add(iu, Ordering::Relaxed) + iu;
++            let all = pb.saturating_add(ib);
++            let next = NEXT_LOG.load(Ordering::Relaxed);
++            if all >= next
++                && NEXT_LOG
++                    .compare_exchange(next, all + (512 << 20), Ordering::Relaxed, Ordering::Relaxed)
++                    .is_ok()
++            {
++                eprintln!(
++                    "metal2vulkan: coherence-split: pool_mib={:.1}({:.1}ms,r={pr}) imp_mib={:.1}({:.1}ms,r={ir})",
++                    pb as f64 / 1048576.0,
++                    tpu as f64 / 1000.0,
++                    ib as f64 / 1048576.0,
++                    tiu as f64 / 1000.0,
++                );
++            }
++        }
+         if total >= (1 << 20) {
+             use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+             static LOGGED_1M: AtomicUsize = AtomicUsize::new(0);
+@@ -507,9 +596,10 @@ impl Coherence {
+                 PEAK_US.fetch_max(flush_us, Ordering::Relaxed);
+                 let max_r = ranges.iter().map(|r| r.bytes()).max().unwrap_or(0);
+                 eprintln!(
+-                    "metal2vulkan: peak-flush: point={point:?} ranges={} total_mib={:.2} max_range_mib={:.2} flush_us={}",
++                    "metal2vulkan: peak-flush: point={point:?} ranges={} total_mib={:.2} imp_mib={:.2} max_range_mib={:.2} flush_us={}",
+                     ranges.len(),
+                     total as f64 / 1048576.0,
++                    imp_b as f64 / 1048576.0,
+                     max_r as f64 / 1048576.0,
+                     flush_us,
+                 );
