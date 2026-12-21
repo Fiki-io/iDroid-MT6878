@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Mon, 21 Dec 2026 13:25:08 +0700
+Subject: [PATCH] Runtime: log Mali feedback/layout extensions and sampler LOD
+ clamps
+
+Print vk-exts (fb_layout, fb_dyn, local_read, unified, tile_img,
+raster_ord, maint8, robust2) on boot so we know whether ARM
+Mali-G615 MC2 supports static attachment feedback loop or unified
+image layouts even though the combined feedback_loop gate was false.
+
+Expose SamplerInner::descriptor() (pub(crate)) and include bound
+fragment sampler count, min/max LOD clamps, and draws.levels presence
+in the capped shadow-diag log (max 20 lines) to confirm whether
+disjoint-mip [0, L) ImageView sampling eliminates all 68,469 mipmap
+downsample shadow copies without extra copies or TBDR barriers.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 19 +++++++++++++
+ .../src/render_encoder.rs                     | 28 ++++++++++++++++---
+ crates/metal2vulkan-runtime/src/sampler.rs    |  4 +++
+ 3 files changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 8d1a0377c5102d1e3ce62e99d9c4b7f3762ac749..84e87148646fd62a8d269274b6a56866208d36d4 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1237,6 +1237,25 @@ impl Device {
+             capabilities.driver_bugs.len(),
+             capabilities.driver_bugs
+         );
++        if let Ok(props) = unsafe { vk_instance.enumerate_device_extension_properties(raw) } {
++            let has = |target: &std::ffi::CStr| {
++                props.iter().any(|p| {
++                    // SAFETY: Vulkan guarantees NUL-terminated extension_name.
++                    unsafe { std::ffi::CStr::from_ptr(p.extension_name.as_ptr()) == target }
++                })
++            };
++            eprintln!(
++                "metal2vulkan: vk-exts: fb_layout={} fb_dyn={} local_read={} unified={} tile_img={} raster_ord={} maint8={} robust2={}",
++                has(ash::ext::attachment_feedback_loop_layout::NAME),
++                has(ash::ext::attachment_feedback_loop_dynamic_state::NAME),
++                has(ash::khr::dynamic_rendering_local_read::NAME),
++                has(c"VK_KHR_unified_image_layouts"),
++                has(ash::ext::shader_tile_image::NAME),
++                has(ash::ext::rasterization_order_attachment_access::NAME),
++                has(c"VK_KHR_maintenance8"),
++                has(ash::ext::robustness2::NAME),
++            );
++        }
+         // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+         // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
+         // Point of Coherency covers all virtual aliases of the same physical page (including
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index ee237cef5526cf5fc3e2af451848494a0000d69f..d4bf5feba49eeb1daf4e416ab1a2ab7c3773399a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3707,12 +3707,12 @@ impl RenderCommandEncoder {
+                 static COUNT: AtomicU64 = AtomicU64::new(0);
+                 static PEAK: AtomicU64 = AtomicU64::new(0);
+                 let c = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+-                if LOGGED.load(Ordering::Relaxed) < 16 {
++                if LOGGED.load(Ordering::Relaxed) < 20 {
+                     let prev = PEAK.load(Ordering::Relaxed);
+                     let is_peak =
+                         tex_bytes >= (64 << 10) && tex_bytes > prev.saturating_add(prev / 4);
+-                    let milestone = c == 1 || c == 50 || c == 500 || c == 5000;
+-                    if (is_peak || milestone) && LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
++                    let milestone = c == 1 || c == 50 || c == 200 || c == 500 || c == 2000 || c == 5000 || c == 10000;
++                    if (is_peak || milestone) && LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+                         if is_peak {
+                             PEAK.fetch_max(tex_bytes, Ordering::Relaxed);
+                         }
+@@ -3720,8 +3720,24 @@ impl RenderCommandEncoder {
+                         {
+                             let d = read.texture.descriptor();
+                             let own = plan.iter().all(|p| p.own_pixel);
++                            let mut s_cnt = 0u32;
++                            let mut lod_min = f32::INFINITY;
++                            let mut lod_max = -1.0f32;
++                            for entry in self.tables[FRAGMENT].samplers.iter().flatten() {
++                                s_cnt += 1;
++                                let sd = entry.descriptor();
++                                lod_min = lod_min.min(sd.lod_min_clamp);
++                                lod_max = lod_max.max(sd.lod_max_clamp);
++                            }
++                            if s_cnt == 0 {
++                                lod_min = -1.0;
++                            }
++                            let lvls = self
++                                .pipeline
++                                .as_ref()
++                                .map_or(false, |p| !p.inner.compiled.draws.levels.is_empty());
+                             eprintln!(
+-                                "metal2vulkan: shadow-diag: n={c} w={} h={} fmt={:?} mips={} layers={} bk={:?} kib={:.1} clr={} trk={} res={} own={} rend=({},{}) laid={} areas={}",
++                                "metal2vulkan: shadow-diag: n={c} w={} h={} fmt={:?} mips={} layers={} bk={:?} kib={:.1} clr={} trk={} res={} own={} rend=({},{}) laid={} areas={} sc={} lod=({:.1},{:.1}) lvls={}",
+                                 d.width,
+                                 d.height,
+                                 d.pixel_format,
+@@ -3737,6 +3753,10 @@ impl RenderCommandEncoder {
+                                 s.rendered.1,
+                                 rendered,
+                                 copied.len(),
++                                s_cnt,
++                                lod_min,
++                                lod_max,
++                                lvls,
+                             );
+                         }
+                     }
+diff --git a/crates/metal2vulkan-runtime/src/sampler.rs b/crates/metal2vulkan-runtime/src/sampler.rs
+index d1575f419bb9cd0cfed9016ede995bf2583926de..a21d6790924e5af736112159ad89a2920d7a33e1 100644
+--- a/crates/metal2vulkan-runtime/src/sampler.rs
++++ b/crates/metal2vulkan-runtime/src/sampler.rs
+@@ -220,6 +220,10 @@ impl Drop for SamplerInner {
+ }
+ 
+ impl SamplerInner {
++    pub(crate) fn descriptor(&self) -> &SamplerDescriptor {
++        &self.descriptor
++    }
++
+     /// The variant of a state whose descriptor with a bind's clamps is `descriptor`: its device
+     /// samplers taken from the device's samplers, its elements at a variant element.
+     ///

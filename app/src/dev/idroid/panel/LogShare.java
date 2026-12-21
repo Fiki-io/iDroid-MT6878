@@ -75,6 +75,7 @@ final class LogShare {
             String compFin = lastLineOr(gpuTail, gpuHead, "compute-finish:");
             String cohMode = lastLineOr(gpuTail, gpuHead, "coherence-mode:");
             String vkDev = lastLineOr(gpuTail, gpuHead, "metal2vulkan: device:");
+            String vkExts = lastLineOr(gpuTail, gpuHead, "metal2vulkan: vk-exts:");
             String shadowDiag = lastLineOr(gpuTail, gpuHead, "shadow-diag:");
             String surfAhb = lastLineOr(gpuTail, gpuHead, "surf-ram: AHB");
             String disp = lastLineOr(gpuTail, gpuHead, "gpu-host: the display:");
@@ -109,6 +110,7 @@ final class LogShare {
             if (compFin != null) out.append("ComputeFin: ").append(trimPrefix(compFin, "compute-finish:")).append('\n');
             if (cohMode != null) out.append("CohMode: ").append(trimPrefix(cohMode, "coherence-mode:")).append('\n');
             if (vkDev != null) out.append("VkDev: ").append(trimPrefix(vkDev, "metal2vulkan: device:")).append('\n');
+            if (vkExts != null) out.append("VkExts: ").append(trimPrefix(vkExts, "metal2vulkan: vk-exts:")).append('\n');
             if (shadowDiag != null) out.append("ShadowDiag: ").append(trimPrefix(shadowDiag, "shadow-diag:")).append('\n');
             if (disp != null) out.append("Display: ").append(trimPrefix(disp, "the display:")).append('\n');
             if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');

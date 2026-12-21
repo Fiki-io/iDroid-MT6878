@@ -113,3 +113,4 @@ Runtime-bind-Mali-dma-buf-render-target-textures-in-.patch
 Runtime-split-non-coherent-flush-stats-into-pool-vs-.patch
 Runtime-use-ARM64-EL0-dc-cvac-civac-for-Android-non-.patch
 Runtime-always-log-Vulkan-device-capabilities-and-ca.patch
+Runtime-log-Mali-feedback-layout-extensions-and-samp.patch
