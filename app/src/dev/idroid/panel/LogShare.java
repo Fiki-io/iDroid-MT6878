@@ -209,6 +209,10 @@ final class LogShare {
         if (cam != null && !cam.isEmpty()) {
             out.append("Camera: ").append(cam).append('\n');
         }
+        String camList = CameraLink.camList;
+        if (camList != null && !camList.isEmpty()) {
+            out.append("CamList: ").append(camList).append('\n');
+        }
         return out.toString();
     }
 

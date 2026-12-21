@@ -83,9 +83,11 @@ constexpr int kNiceBackground = 8, kNiceUtility = 2;
 
 void qos_nice_apply(uint32_t qos) {
   const bool bg = qos == 1 || qos == 2;
-  const bool fg = qos == 5 || qos == 6;
   set_nice_delta(bg ? kNiceBackground : qos == 3 ? kNiceUtility : 0);
-  set_cluster(bg ? 1 : fg ? 2 : 0);
+  // Keep background/maintenance threads on E-cores while letting interactive/foreground
+  // threads float across all cores so EAS spills smoothly when P-cores throttle under
+  // heat or charging instead of piling everything onto 4 throttled cores.
+  set_cluster(bg ? 1 : 0);
 }
 
 void qos_nice_background(bool background) {

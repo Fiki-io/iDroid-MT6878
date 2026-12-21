@@ -267,7 +267,9 @@ final class VideoDecoderLink implements Closeable {
                     if (color == CodecCapabilities.COLOR_FormatYUV420SemiPlanar) semiPlanar = true;
                 }
                 if (!readable) continue;
-                if (Build.VERSION.SDK_INT >= 30 && caps.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency))
+                String codecName = info.getName().toLowerCase(java.util.Locale.ROOT);
+                boolean mtk = codecName.startsWith("c2.mtk.") || codecName.startsWith("omx.mtk.");
+                if (!mtk && Build.VERSION.SDK_INT >= 30 && caps.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency))
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                 if (!tenBit && semiPlanar && format.containsKey(MediaFormat.KEY_WIDTH)) {
                     format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420SemiPlanar);

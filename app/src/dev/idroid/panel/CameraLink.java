@@ -99,6 +99,8 @@ final class CameraLink implements Closeable {
     private Float zoomRatio;
     /** Last opened camera configuration summary for summary.txt diagnostics. */
     static volatile String lastConfig = "";
+    /** Inventory of Camera2 IDs (facing, focal, zoom range, fps, ois/eis) for summary.txt. */
+    static volatile String camList = "";
     /** The name the guest's ultrawide lens has in the capabilities and the D27 profile. */
     static final String ULTRA_WIDE = "Back Ultra Wide Camera";
     private int copyRotation;
@@ -220,8 +222,35 @@ final class CameraLink implements Closeable {
         CameraManager manager = activity.getSystemService(CameraManager.class);
         if (manager == null) { disconnect(client.socket); return; }
         try {
+            String[] ids = manager.getCameraIdList();
+            if (camList.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                for (String cid : ids) {
+                    try {
+                        CameraCharacteristics cc = manager.getCameraCharacteristics(cid);
+                        Integer f = cc.get(CameraCharacteristics.LENS_FACING);
+                        String fl = Integer.valueOf(CameraCharacteristics.LENS_FACING_BACK).equals(f) ? "B"
+                                : Integer.valueOf(CameraCharacteristics.LENS_FACING_FRONT).equals(f) ? "F" : "X";
+                        android.util.Range<Float> zr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                                ? cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) : null;
+                        float[] foc = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                        Float mf = cc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                        boolean hasOis = containsMode(cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION),
+                                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+                        boolean hasEis = containsMode(cc.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES),
+                                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+                        if (sb.length() > 0) sb.append(" | ");
+                        sb.append(cid).append(':').append(fl);
+                        if (foc != null && foc.length > 0) sb.append(" f=").append(foc[0]);
+                        if (zr != null) sb.append(" z=[").append(zr.getLower()).append("..").append(zr.getUpper()).append(']');
+                        if (mf != null) sb.append(" mF=").append(mf);
+                        sb.append(" ois=").append(hasOis ? 1 : 0).append(" eis=").append(hasEis ? 1 : 0);
+                    } catch (CameraAccessException | IllegalArgumentException ignored) {}
+                }
+                camList = sb.toString();
+            }
             int facing = client.front ? CameraCharacteristics.LENS_FACING_FRONT : CameraCharacteristics.LENS_FACING_BACK;
-            for (String id : manager.getCameraIdList()) {
+            for (String id : ids) {
                 CameraCharacteristics info = manager.getCameraCharacteristics(id);
                 if (!Integer.valueOf(facing).equals(info.get(CameraCharacteristics.LENS_FACING))) continue;
                 Size[] sizes = yuvSizes(info);
@@ -495,6 +524,21 @@ final class CameraLink implements Closeable {
         return -1;
     }
 
+    private static android.util.Range<Integer> pickFpsRange(CameraCharacteristics info) {
+        android.util.Range<Integer>[] ranges = info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        if (ranges == null || ranges.length == 0) return null;
+        android.util.Range<Integer> best = null;
+        for (android.util.Range<Integer> r : ranges) {
+            if (r.getUpper() < 30) continue;
+            // Prefer exact fixed [30, 30] to avoid indoor exposure/FPS flicker during recording;
+            // otherwise pick the narrowest range reaching 30 fps (capped at 30).
+            if (r.getLower() == 30 && r.getUpper() == 30) return r;
+            if (r.getUpper() > 30) continue;
+            if (best == null || r.getLower() > best.getLower()) best = r;
+        }
+        return best;
+    }
+
     private CaptureRequest request(int template, Surface target) throws CameraAccessException {
         CaptureRequest.Builder builder = camera.createCaptureRequest(template);
         boolean still = template == CameraDevice.TEMPLATE_STILL_CAPTURE;
@@ -515,6 +559,14 @@ final class CameraLink implements Closeable {
             int awb = pickMode(info.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES),
                     CaptureRequest.CONTROL_AWB_MODE_AUTO);
             if (awb >= 0) builder.set(CaptureRequest.CONTROL_AWB_MODE, awb);
+            int ab = pickMode(info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES),
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ,
+                    CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO);
+            if (ab >= 0) builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, ab);
+            if (!still) {
+                android.util.Range<Integer> fps = pickFpsRange(info);
+                if (fps != null) builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps);
+            }
             int edge = still
                     ? pickMode(info.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),
                             CaptureRequest.EDGE_MODE_HIGH_QUALITY, CaptureRequest.EDGE_MODE_FAST)
@@ -532,6 +584,9 @@ final class CameraLink implements Closeable {
             int ois = pickMode(info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION),
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
             if (ois >= 0) builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, ois);
+            int eis = pickMode(info.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES),
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+            if (eis >= 0) builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, eis);
         }
         builder.addTarget(target);
         return builder.build();
@@ -582,16 +637,20 @@ final class CameraLink implements Closeable {
                         client.sentStill = new Size(still.getWidth(), still.getHeight());
                     }
                     Integer afMode = preview.get(CaptureRequest.CONTROL_AF_MODE);
+                    Integer abMode = preview.get(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE);
                     Integer edgeMode = preview.get(CaptureRequest.EDGE_MODE);
                     Integer oisMode = preview.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE);
+                    Integer eisMode = preview.get(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE);
+                    android.util.Range<Integer> fpsR = preview.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
                     Float minFocus = cameraInfo != null
                             ? cameraInfo.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) : null;
                     lastConfig = "id=" + camera.getId()
                             + (client.front ? "(front)" : client.wide ? "(wide)" : "(back)")
                             + " preview=" + reader.getWidth() + "x" + reader.getHeight()
                             + " still=" + still.getWidth() + "x" + still.getHeight()
-                            + " af=" + afMode + " minF=" + minFocus
-                            + " edge=" + edgeMode + " ois=" + oisMode
+                            + " af=" + afMode + " ab=" + abMode + " minF=" + minFocus
+                            + " fps=" + (fpsR == null ? "-" : fpsR.getLower() + "-" + fpsR.getUpper())
+                            + " edge=" + edgeMode + " ois=" + oisMode + " eis=" + eisMode
                             + " rot=" + copyRotation
                             + (zoomRatio == null ? "" : " zoom=" + zoomRatio);
                     Log.i("iDroidCamera", "Camera2 " + lastConfig);
