@@ -399,8 +399,13 @@ bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
   if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
   Hold hold(g_ranges_lock);
-  return (g_ranges.contains(pc) || g_jit_ranges.contains(pc)) &&
-         plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
+  const bool tracked = g_ranges.contains(pc) || g_jit_ranges.contains(pc) ||
+                       (corecrypto_patch_allowed() && loader::in_pacga_keep(pc));
+  if (!tracked || !plain_forms::is_plain(__atomic_load_n(reinterpret_cast<const uint32_t*>(pc), __ATOMIC_ACQUIRE)))
+    return false;
+  char* cp = reinterpret_cast<char*>(pc);
+  __builtin___clear_cache(cp, cp + 4);
+  return true;
 }
 
 // The cache already contains unsigned addresses and ikernel disables guest

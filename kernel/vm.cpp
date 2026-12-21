@@ -526,7 +526,13 @@ bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
   if (!cache_kept) note_ro_cache_write(page, len);
   void* at = reinterpret_cast<void*>(page);
   if (mprotect(at, len, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-    memcpy(reinterpret_cast<void*>(addr), bytes, n);
+    if (n == 4 && (addr & 3) == 0) {
+      uint32_t word;
+      memcpy(&word, bytes, 4);
+      __atomic_store_n(reinterpret_cast<uint32_t*>(addr), word, __ATOMIC_RELEASE);
+    } else {
+      memcpy(reinterpret_cast<void*>(addr), bytes, n);
+    }
     mprotect(at, len, PROT_READ | PROT_EXEC);
   } else {
     void* copy = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
