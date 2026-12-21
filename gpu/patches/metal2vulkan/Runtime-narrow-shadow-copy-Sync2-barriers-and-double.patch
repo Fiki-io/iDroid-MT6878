@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Mon, 21 Dec 2026 13:45:35 +0700
+Subject: [PATCH] Runtime: narrow shadow-copy Sync2 barriers and double clean
+ cache
+
+shadow-diag on MT6878 (Mali-G615 MC2, driver_id=9, fb_layout=false)
+confirmed that all 27,614-68,469 shadow copies per session are
+CoreAnimation mipmap blur chains (bk=Texture, mips=4..7, layers=1,
+clr=true, laid=false, lod_max=FLT_MAX). Previously every copy emitted
+ALL_COMMANDS -> ALL_COMMANDS memory and image barriers twice per
+pass, draining the entire TBDR pipeline 55,000-137,000 times per
+session.
+
+Narrow shadow_copies() Sync2 barriers to the exact COPY/CLEAR transfer
+stage for the pre-copy wait and to COLOR_ATTACHMENT/DEPTH_STENCIL or
+SHADER_SAMPLED_READ stages (keeping ALL_COMMANDS fallback for GENERAL
+layouts) on the post-copy transition, raise the per-command-buffer
+shadow_clean capacity from 32 to 64 images, and drop the temporary
+shadow-diag prints now that the cause is established.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |   2 +-
+ .../src/render_encoder.rs                     | 204 +++++++++++-------
+ 2 files changed, 133 insertions(+), 73 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index d8788d8ff9c0c94d21ded671f6b7841c8bb397b9..6ee44a1ce667e7f5253f3c8348f3b68edcda45f9 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2917,7 +2917,7 @@ impl Building {
+         let list = if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
+             &mut self.shadow_clean[pos].1
+         } else {
+-            if self.shadow_clean.len() == 32 {
++            if self.shadow_clean.len() == 64 {
+                 self.shadow_clean.remove(0);
+             }
+             self.shadow_clean.push((hazard, Vec::new()));
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index d4bf5feba49eeb1daf4e416ab1a2ab7c3773399a..678d7b301b90692c25b68b909307b11d2a10d19f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3674,19 +3674,137 @@ impl RenderCommandEncoder {
+             let copied: Vec<Area> = (plan.iter()).filter(left).map(|copy| copy.area).collect();
+             let sources = shadow::ranges(&copied);
+             let (rendered, rest) = shadow::parted(&sources, s.rendered);
++            let shadow_barrier = |image: vk::Image,
++                                  range: vk::ImageSubresourceRange,
++                                  old: vk::ImageLayout,
++                                  new: vk::ImageLayout,
++                                  src_stage: vk::PipelineStageFlags2,
++                                  src_access: vk::AccessFlags2,
++                                  dst_stage: vk::PipelineStageFlags2,
++                                  dst_access: vk::AccessFlags2| {
++                vk::ImageMemoryBarrier2::default()
++                    .src_stage_mask(src_stage)
++                    .src_access_mask(src_access)
++                    .dst_stage_mask(dst_stage)
++                    .dst_access_mask(dst_access)
++                    .old_layout(old)
++                    .new_layout(new)
++                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .image(image)
++                    .subresource_range(range)
++            };
++            let copy_clear = vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::CLEAR;
++            let gfx_sample =
++                vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER;
+             if rendered {
+                 loaded |= !self.begun && self.pass.clears(s.image);
+                 let at = range((level, [layer, layer + 1]));
+-                away.push(layout_barrier(s.image, at, s.layout, source));
+-                back.push(layout_barrier(s.image, at, source, s.layout));
++                away.push(shadow_barrier(
++                    s.image,
++                    at,
++                    s.layout,
++                    source,
++                    vk::PipelineStageFlags2::ALL_COMMANDS,
++                    vk::AccessFlags2::MEMORY_WRITE,
++                    vk::PipelineStageFlags2::COPY,
++                    vk::AccessFlags2::TRANSFER_READ,
++                ));
++                let (dst_stage, dst_access) = if s.layout == vk::ImageLayout::GENERAL {
++                    (
++                        vk::PipelineStageFlags2::ALL_COMMANDS,
++                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
++                    )
++                } else if s.aspects == vk::ImageAspectFlags::COLOR {
++                    (
++                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
++                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
++                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
++                    )
++                } else if !s.aspects.contains(vk::ImageAspectFlags::COLOR) {
++                    (
++                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
++                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
++                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
++                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
++                    )
++                } else {
++                    (
++                        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
++                            | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
++                            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
++                        vk::AccessFlags2::COLOR_ATTACHMENT_READ
++                            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
++                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
++                            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
++                    )
++                };
++                back.push(shadow_barrier(
++                    s.image,
++                    at,
++                    source,
++                    s.layout,
++                    vk::PipelineStageFlags2::COPY,
++                    vk::AccessFlags2::NONE,
++                    dst_stage,
++                    dst_access,
++                ));
+             }
+             for at in rest.into_iter().map(range) {
+-                away.push(layout_barrier(s.image, at, s.home, source));
+-                back.push(layout_barrier(s.image, at, source, s.home));
++                away.push(shadow_barrier(
++                    s.image,
++                    at,
++                    s.home,
++                    source,
++                    vk::PipelineStageFlags2::ALL_COMMANDS,
++                    vk::AccessFlags2::MEMORY_WRITE,
++                    vk::PipelineStageFlags2::COPY,
++                    vk::AccessFlags2::TRANSFER_READ,
++                ));
++                let (dst_stage, dst_access) = if s.home == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
++                {
++                    (
++                        gfx_sample | vk::PipelineStageFlags2::COMPUTE_SHADER,
++                        vk::AccessFlags2::SHADER_SAMPLED_READ,
++                    )
++                } else {
++                    (
++                        vk::PipelineStageFlags2::ALL_COMMANDS,
++                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
++                    )
++                };
++                back.push(shadow_barrier(
++                    s.image,
++                    at,
++                    source,
++                    s.home,
++                    vk::PipelineStageFlags2::COPY,
++                    vk::AccessFlags2::NONE,
++                    dst_stage,
++                    dst_access,
++                ));
+             }
+             for at in shadow::ranges(&areas).into_iter().map(range) {
+-                away.push(layout_barrier(s.shadow, at, read_only, destination));
+-                back.push(layout_barrier(s.shadow, at, destination, read_only));
++                away.push(shadow_barrier(
++                    s.shadow,
++                    at,
++                    read_only,
++                    destination,
++                    gfx_sample | copy_clear,
++                    vk::AccessFlags2::TRANSFER_WRITE,
++                    copy_clear,
++                    vk::AccessFlags2::TRANSFER_WRITE,
++                ));
++                back.push(shadow_barrier(
++                    s.shadow,
++                    at,
++                    destination,
++                    read_only,
++                    copy_clear,
++                    vk::AccessFlags2::TRANSFER_WRITE,
++                    gfx_sample,
++                    vk::AccessFlags2::SHADER_SAMPLED_READ,
++                ));
+             }
+             if copied.is_empty() {
+                 continue;
+@@ -3695,78 +3813,20 @@ impl RenderCommandEncoder {
+                 .map(|area| region(area, s.aspects))
+                 .collect();
+             count += copied.len() as u64;
+-            let mut tex_bytes = 0u64;
+             for copy in plan.iter().filter(left) {
+-                let b = copy.area.texels() * s.texel;
+-                tex_bytes += b;
+-                copied_bytes.add(b, copy.own_pixel, copy.moment);
+-            }
+-            {
+-                use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+-                static LOGGED: AtomicUsize = AtomicUsize::new(0);
+-                static COUNT: AtomicU64 = AtomicU64::new(0);
+-                static PEAK: AtomicU64 = AtomicU64::new(0);
+-                let c = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+-                if LOGGED.load(Ordering::Relaxed) < 20 {
+-                    let prev = PEAK.load(Ordering::Relaxed);
+-                    let is_peak =
+-                        tex_bytes >= (64 << 10) && tex_bytes > prev.saturating_add(prev / 4);
+-                    let milestone = c == 1 || c == 50 || c == 200 || c == 500 || c == 2000 || c == 5000 || c == 10000;
+-                    if (is_peak || milestone) && LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+-                        if is_peak {
+-                            PEAK.fetch_max(tex_bytes, Ordering::Relaxed);
+-                        }
+-                        if let Some(read) = reads.iter().find(|r| r.texture.hazard_id() == s.hazard)
+-                        {
+-                            let d = read.texture.descriptor();
+-                            let own = plan.iter().all(|p| p.own_pixel);
+-                            let mut s_cnt = 0u32;
+-                            let mut lod_min = f32::INFINITY;
+-                            let mut lod_max = -1.0f32;
+-                            for entry in self.tables[FRAGMENT].samplers.iter().flatten() {
+-                                s_cnt += 1;
+-                                let sd = entry.descriptor();
+-                                lod_min = lod_min.min(sd.lod_min_clamp);
+-                                lod_max = lod_max.max(sd.lod_max_clamp);
+-                            }
+-                            if s_cnt == 0 {
+-                                lod_min = -1.0;
+-                            }
+-                            let lvls = self
+-                                .pipeline
+-                                .as_ref()
+-                                .map_or(false, |p| !p.inner.compiled.draws.levels.is_empty());
+-                            eprintln!(
+-                                "metal2vulkan: shadow-diag: n={c} w={} h={} fmt={:?} mips={} layers={} bk={:?} kib={:.1} clr={} trk={} res={} own={} rend=({},{}) laid={} areas={} sc={} lod=({:.1},{:.1}) lvls={}",
+-                                d.width,
+-                                d.height,
+-                                d.pixel_format,
+-                                d.mipmap_level_count,
+-                                d.array_length,
+-                                read.texture.backing(),
+-                                tex_bytes as f64 / 1024.0,
+-                                clear.is_some(),
+-                                s.trackable,
+-                                s.resolved,
+-                                own,
+-                                s.rendered.0,
+-                                s.rendered.1,
+-                                rendered,
+-                                copied.len(),
+-                                s_cnt,
+-                                lod_min,
+-                                lod_max,
+-                                lvls,
+-                            );
+-                        }
+-                    }
+-                }
++                copied_bytes.add(copy.area.texels() * s.texel, copy.own_pixel, copy.moment);
+             }
+             copies.push((s.image, s.shadow, regions));
+         }
+         self.interrupt(loaded, |building, core| {
+             let command = building.ordered_command()?;
+-            let memory = [memory_barrier(Reach::Commands)];
++            let memory = [vk::MemoryBarrier2::default()
++                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
++                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
++                .dst_stage_mask(vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::CLEAR)
++                .dst_access_mask(
++                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
++                )];
+             let device = &core.device;
+             // SAFETY: the command buffer records outside any rendering and keeps each image until
+             // it retires (its pass's attachment texture holds it, and it its shadow); each range
