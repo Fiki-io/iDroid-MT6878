@@ -74,6 +74,8 @@ final class LogShare {
             String surfZc = lastLineOr(gpuTail, gpuHead, "enabling zero-copy IOSurface views");
             String compFin = lastLineOr(gpuTail, gpuHead, "compute-finish:");
             String cohMode = lastLineOr(gpuTail, gpuHead, "coherence-mode:");
+            String vkDev = lastLineOr(gpuTail, gpuHead, "metal2vulkan: device:");
+            String shadowDiag = lastLineOr(gpuTail, gpuHead, "shadow-diag:");
             String surfAhb = lastLineOr(gpuTail, gpuHead, "surf-ram: AHB");
             String disp = lastLineOr(gpuTail, gpuHead, "gpu-host: the display:");
             String hint = lastLineOr(gpuTail, gpuHead, "the frame hint:");
@@ -106,6 +108,8 @@ final class LogShare {
             if (surfZc != null) out.append("SurfZC: ").append(trimPrefix(surfZc, "ahb-region:")).append('\n');
             if (compFin != null) out.append("ComputeFin: ").append(trimPrefix(compFin, "compute-finish:")).append('\n');
             if (cohMode != null) out.append("CohMode: ").append(trimPrefix(cohMode, "coherence-mode:")).append('\n');
+            if (vkDev != null) out.append("VkDev: ").append(trimPrefix(vkDev, "metal2vulkan: device:")).append('\n');
+            if (shadowDiag != null) out.append("ShadowDiag: ").append(trimPrefix(shadowDiag, "shadow-diag:")).append('\n');
             if (disp != null) out.append("Display: ").append(trimPrefix(disp, "the display:")).append('\n');
             if (hint != null) out.append("Frame: ").append(trimPrefix(hint, "the frame hint:")).append('\n');
             if (blkHeap != null) out.append("BlkHeap: ").append(trimPrefix(blkHeap, "peak-block:")).append('\n');
@@ -159,6 +163,12 @@ final class LogShare {
                 long pipeNs = Math.max(0, metric(counts, "rt-pipeline-creation-ns"));
                 long makeNs = Math.max(0, metric(counts, "rt-render-content-make-ns"));
                 long transNs = Math.max(0, metric(counts, "rt-translation-ns"));
+                long shCopies = Math.max(0, metric(counts, "rt-attachment-read-copies"));
+                long shBytes = Math.max(0, metric(counts, "rt-attachment-read-copy-bytes"));
+                long shInPlace = Math.max(0, metric(counts, "rt-attachment-in-place-reads"));
+                long schedNs = Math.max(0, metric(counts, "rt-commit-to-scheduled-ns"));
+                long shapeDlB = Math.max(0, metric(counts, "rt-shape-download-bytes"));
+                long shapeNoPg = Math.max(0, metric(counts, "rt-shape-in-place-refused-no-pages"));
 
                 out.append(String.format(Locale.ROOT,
                         "Coherence: flush=%.1fMB(%.1fms,n=%d) inv=%.1fMB(%.1fms,n=%d)\n",
@@ -178,6 +188,9 @@ final class LogShare {
                 out.append(String.format(Locale.ROOT,
                         "Compile: pipe=%.2fs make=%.2fs trans=%.2fs\n",
                         pipeNs / 1e9, makeNs / 1e9, transNs / 1e9));
+                out.append(String.format(Locale.ROOT,
+                        "Shadow: copies=%d(%.1fMB) inPlace=%d | Sched=%.2fs shapeDl=%.1fMB noPages=%d\n",
+                        shCopies, mb(shBytes), shInPlace, schedNs / 1e9, mb(shapeDlB), shapeNoPg));
             } else {
                 out.append("Stats60s: belum muncul (tunggu iOS jalan >1 menit)\n");
                 out.append("--- gpu-host.log (5 baris akhir) ---\n");

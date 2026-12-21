@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fiki-io <totoyu379@gmail.com>
+Date: Mon, 21 Dec 2026 13:06:05 +0700
+Subject: [PATCH] Runtime: always log Vulkan device capabilities and capped
+ shadow diagnostics
+
+Un-gate the one-time boot log of driver_id, feedback_loop,
+render_pass_inputs, tile_image_color_read, raster_order, and
+driver_bugs in device.rs so ARM Mali-G615 MC2 capabilities appear in
+normal gpu-host.log runs without M2V_DUMP_SPIRV.
+
+Also add a capped (max 16 lines) shadow-diag log in shadow_copies()
+recording texture dimensions, format, mips, array length, backing,
+bytes, clear eligibility, trackability, and own-pixel status so the
+source of 1.16 GB first-in-pass whole-texture shadow copies on MT6878
+can be pinpointed and eliminated directly.
+
+Upstream-Status: Pending
+Signed-off-by: Fiki-io <totoyu379@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 26 +++++------
+ .../src/render_encoder.rs                     | 46 ++++++++++++++++++-
+ 2 files changed, 57 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 3720adf2c7ea60e6047e08214f8bd84b7f043965..8d1a0377c5102d1e3ce62e99d9c4b7f3762ac749 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1225,20 +1225,18 @@ impl Device {
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;
+         let driver_id = vulkan12.driver_id.as_raw();
+-        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
+-            eprintln!(
+-                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})",
+-                driver_id,
+-                driver_version,
+-                capabilities.feedback_loop,
+-                capabilities.render_pass_inputs(),
+-                capabilities.tile_image_color_read,
+-                capabilities.raster_order,
+-                adreno_two_subpasses,
+-                capabilities.driver_bugs.len(),
+-                capabilities.driver_bugs
+-            );
+-        }
++        eprintln!(
++            "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})",
++            driver_id,
++            driver_version,
++            capabilities.feedback_loop,
++            capabilities.render_pass_inputs(),
++            capabilities.tile_image_color_read,
++            capabilities.raster_order,
++            adreno_two_subpasses,
++            capabilities.driver_bugs.len(),
++            capabilities.driver_bugs
++        );
+         // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+         // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
+         // Point of Coherency covers all virtual aliases of the same physical page (including
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f217a22139d03c2f61f9337e2ea6ced260ec199..ee237cef5526cf5fc3e2af451848494a0000d69f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3695,8 +3695,52 @@ impl RenderCommandEncoder {
+                 .map(|area| region(area, s.aspects))
+                 .collect();
+             count += copied.len() as u64;
++            let mut tex_bytes = 0u64;
+             for copy in plan.iter().filter(left) {
+-                copied_bytes.add(copy.area.texels() * s.texel, copy.own_pixel, copy.moment);
++                let b = copy.area.texels() * s.texel;
++                tex_bytes += b;
++                copied_bytes.add(b, copy.own_pixel, copy.moment);
++            }
++            {
++                use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++                static LOGGED: AtomicUsize = AtomicUsize::new(0);
++                static COUNT: AtomicU64 = AtomicU64::new(0);
++                static PEAK: AtomicU64 = AtomicU64::new(0);
++                let c = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
++                if LOGGED.load(Ordering::Relaxed) < 16 {
++                    let prev = PEAK.load(Ordering::Relaxed);
++                    let is_peak =
++                        tex_bytes >= (64 << 10) && tex_bytes > prev.saturating_add(prev / 4);
++                    let milestone = c == 1 || c == 50 || c == 500 || c == 5000;
++                    if (is_peak || milestone) && LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
++                        if is_peak {
++                            PEAK.fetch_max(tex_bytes, Ordering::Relaxed);
++                        }
++                        if let Some(read) = reads.iter().find(|r| r.texture.hazard_id() == s.hazard)
++                        {
++                            let d = read.texture.descriptor();
++                            let own = plan.iter().all(|p| p.own_pixel);
++                            eprintln!(
++                                "metal2vulkan: shadow-diag: n={c} w={} h={} fmt={:?} mips={} layers={} bk={:?} kib={:.1} clr={} trk={} res={} own={} rend=({},{}) laid={} areas={}",
++                                d.width,
++                                d.height,
++                                d.pixel_format,
++                                d.mipmap_level_count,
++                                d.array_length,
++                                read.texture.backing(),
++                                tex_bytes as f64 / 1024.0,
++                                clear.is_some(),
++                                s.trackable,
++                                s.resolved,
++                                own,
++                                s.rendered.0,
++                                s.rendered.1,
++                                rendered,
++                                copied.len(),
++                            );
++                        }
++                    }
++                }
+             }
+             copies.push((s.image, s.shadow, regions));
+         }

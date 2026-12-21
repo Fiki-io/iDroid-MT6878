@@ -112,3 +112,4 @@ Runtime-log-owner-offset-and-write-flag-of-8-MiB-buf.patch
 Runtime-bind-Mali-dma-buf-render-target-textures-in-.patch
 Runtime-split-non-coherent-flush-stats-into-pool-vs-.patch
 Runtime-use-ARM64-EL0-dc-cvac-civac-for-Android-non-.patch
+Runtime-always-log-Vulkan-device-capabilities-and-ca.patch

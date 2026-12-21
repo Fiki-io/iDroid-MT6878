@@ -1450,6 +1450,18 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
+  if ((m.pc & 3) == 0 && m.pc >= 0x10000 && vm::range_in_guest(m.pc - 12, 32)) {
+    uint32_t code[8] = {};
+    struct iovec local{code, sizeof(code)};
+    struct iovec remote{reinterpret_cast<void*>(m.pc - 12), sizeof(code)};
+    const int saved_errno = errno;
+    const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    errno = saved_errno;
+    if (got == static_cast<ssize_t>(sizeof(code))) {
+      logf("  code pc-12: %08x %08x %08x [%08x] %08x %08x %08x %08x",
+           code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
+    }
+  }
   identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
 }
