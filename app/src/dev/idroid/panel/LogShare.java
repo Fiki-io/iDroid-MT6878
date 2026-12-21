@@ -162,7 +162,7 @@ final class LogShare {
 
                 out.append(String.format(Locale.ROOT,
                         "Coherence: flush=%.1fMB(%.1fms,n=%d) inv=%.1fMB(%.1fms,n=%d)\n",
-                        mb(fBytes), ms(fNs), fCalls, mb(iBytes), ms(iNs), iCalls));
+                        mb(fBytes), Math.max(0.0, ms(fNs)), fCalls, mb(iBytes), Math.max(0.0, ms(iNs)), iCalls));
                 out.append(String.format(Locale.ROOT,
                         "FirstUse: var=%d(%.1fms,max=%.1fms) unfin=%d(%.1fms,max=%.1fms)\n",
                         fuN, ms(fuNs), ms(fuMax), ufN, ms(ufNs), ms(ufMax)));

@@ -32,8 +32,8 @@ import java.nio.ByteOrder;
 final class AudioLink {
     private static final String TAG = "iDroidAudio";
     private static final int FORMAT = 0x55414449;  // 'IDAU'
-    /** Silence after the last received PCM chunk before stopping the track to avoid underruns. */
-    private static final int IDLE_MS = 80;
+    /** Silence after the last received PCM chunk before stopping the track to avoid underruns and stop/start pops. */
+    private static final int IDLE_MS = 500;
     /** Target jitter cushion ahead of the playback head: absorbs guest IO, frame spikes, and host notifications. */
     private static final int TARGET_MS = 105;
     /** Requested track capacity, subject to Android's minimum. */
