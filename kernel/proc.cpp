@@ -1572,6 +1572,7 @@ bool is_protected_daemon(const char* path) {
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
+      "/usr/libexec/idroid-location",
       "/usr/libexec/cameracaptured",
   };
   const std::string_view p(path);
@@ -1586,6 +1587,8 @@ bool is_protected_daemon(const char* path) {
       "launchd",              "SpringBoard",         "backboardd",       "runningboardd",
       "configd",              "logd",                "tccd",             "securityd",
       "notifyd",              "distnoted",           "fseventsd",        "containermanagerd",
+      "containermanagerd_system", "MobileGestaltHelper", "chronod",      "locationd",
+      "usernotificationsd",   "accountsd",           "idroid-location",
       "cfprefsd",             "lsd",                 "trustd",           "timed",
       "powerd",               "powerexceptionsd",    "UserEventAgent",   "mDNSResponder",
       "audiomxd",             "iconservicesagent",   "pkd",              "fontservicesd",
@@ -1764,7 +1767,7 @@ void shed_under_pressure() {
   constexpr int64_t kMaxCooldownNs = 300000000000LL;         // 300 s (5 min)
   constexpr int64_t kStrikeWindowNs = 360000000000LL;        // 6 min repeat window (covers 180 s cd)
   const bool severe = pct < levels.severe_pct;
-  const int max_kills = severe ? budget : std::min(budget, 2);
+  const int max_kills = std::min(budget, severe ? 6 : 2);
   static struct {
     uint64_t hash;
     int64_t at_ns;
